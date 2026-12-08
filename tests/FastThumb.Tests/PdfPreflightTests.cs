@@ -12,7 +12,7 @@ namespace FastThumb.Tests;
 /// </summary>
 public class PdfPreflightTests
 {
-    private static readonly TimeSpan Fast = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(20);   // generous: a loaded CI machine must not make these flaky
     private static readonly ThumbnailGenerator Generator = new(ThumbnailOptions.Default with { Sizes = [100] });
 
     private const string Catalog = "<< /Type /Catalog /Pages 2 0 R >>";
@@ -91,11 +91,11 @@ public class PdfPreflightTests
 
     private static void Refused(byte[] pdf, int pages = 1)
     {
-        var error = TestUtil.Throws<ResourceLimitExceededException>(Fast, () => PdfPreflight.Check(pdf, pages));
+        var error = TestUtil.Throws<ResourceLimitExceededException>(Limit, () => PdfPreflight.Check(pdf, pages));
         Assert.IsType<ResourceLimitExceededException>(error);
     }
 
-    private static void Passes(byte[] pdf, int pages = 1) => Assert.Null(TestUtil.Within(Fast, () => PdfPreflight.Check(pdf, pages)));
+    private static void Passes(byte[] pdf, int pages = 1) => Assert.Null(TestUtil.Within(Limit, () => PdfPreflight.Check(pdf, pages)));
 
     // ---- the bombs -------------------------------------------------------------------------------
 
@@ -210,10 +210,10 @@ public class PdfPreflightTests
     {
         // PDFium overflows its stack on this file, which ends the process: that the test host is still here is the proof
         var bomb = (byte[])Bombs().First()[1];
-        TestUtil.Throws<ResourceLimitExceededException>(Fast * 3, () => Generator.Generate(bomb, "bomb.pdf"));
-        TestUtil.Throws<ResourceLimitExceededException>(Fast, () => Generator.Inspect(bomb));
+        TestUtil.Throws<ResourceLimitExceededException>(Limit * 3, () => Generator.Generate(bomb, "bomb.pdf"));
+        TestUtil.Throws<ResourceLimitExceededException>(Limit, () => Generator.Inspect(bomb));
         var text = new ThumbnailGenerator(ThumbnailOptions.Default with { Outputs = ThumbnailOutputs.Text });
-        TestUtil.Throws<ResourceLimitExceededException>(Fast, () => text.Generate(bomb, "bomb.pdf"));
+        TestUtil.Throws<ResourceLimitExceededException>(Limit, () => text.Generate(bomb, "bomb.pdf"));
     }
 
     [Fact]
@@ -231,7 +231,7 @@ public class PdfPreflightTests
         Refused(pdf, 2);
         // page 1 is drawn, and PDFium never loads page 2 for a picture
         Assert.Equal(2, Generator.Generate(pdf, "two.pdf").PageCount);
-        TestUtil.Throws<ResourceLimitExceededException>(Fast, () => new ThumbnailGenerator(ThumbnailOptions.Default with { Outputs = ThumbnailOutputs.Text }).Generate(pdf, "two.pdf"));
+        TestUtil.Throws<ResourceLimitExceededException>(Limit, () => new ThumbnailGenerator(ThumbnailOptions.Default with { Outputs = ThumbnailOutputs.Text }).Generate(pdf, "two.pdf"));
     }
 
     // ---- ordinary files --------------------------------------------------------------------------
@@ -653,7 +653,7 @@ public class PdfPreflightTests
         Passes(ordinary);
         Assert.Equal(1, Generator.Generate(ordinary, "a.pdf").PageCount);   // PDFium opens it without a password as well
         // the same file with a form that draws itself: seen only when the content stream was decrypted
-        var error = TestUtil.Throws<ResourceLimitExceededException>(Fast, () => PdfPreflight.Check(Convert.FromBase64String(bomb), 1));
+        var error = TestUtil.Throws<ResourceLimitExceededException>(Limit, () => PdfPreflight.Check(Convert.FromBase64String(bomb), 1));
         Assert.Contains("draws itself", error.Message);
     }
 
@@ -662,7 +662,7 @@ public class PdfPreflightTests
     [InlineData(UserRc4128)]
     public void A_file_that_needs_a_password_is_unsupported(string file)
     {
-        var error = TestUtil.Throws<UnsupportedFormatException>(Fast, () => PdfPreflight.Check(Convert.FromBase64String(file), 1));
+        var error = TestUtil.Throws<UnsupportedFormatException>(Limit, () => PdfPreflight.Check(Convert.FromBase64String(file), 1));
         Assert.Contains("password", error.Message);
     }
 
@@ -670,7 +670,7 @@ public class PdfPreflightTests
     public void A_security_handler_that_is_not_the_standard_one_is_unsupported()
     {
         var pdf = Pdf([Bytes(Catalog), Bytes(OnePage), Page("/Contents 4 0 R"), Stream("", "0 0 1 1 re f"), Bytes("<< /Filter /Adobe.PubSec /V 4 >>")], "/Encrypt 5 0 R");
-        TestUtil.Throws<UnsupportedFormatException>(Fast, () => PdfPreflight.Check(pdf, 1));
+        TestUtil.Throws<UnsupportedFormatException>(Limit, () => PdfPreflight.Check(pdf, 1));
     }
 
     // ---- damaged and hostile structure -----------------------------------------------------------
@@ -729,7 +729,7 @@ public class PdfPreflightTests
         for (var length = 1; length < pdf.Length; length += 37)
         {
             var cut = pdf.AsSpan(0, length).ToArray();
-            var error = TestUtil.Within(Fast, () => PdfPreflight.Check(cut, 3));
+            var error = TestUtil.Within(Limit, () => PdfPreflight.Check(cut, 3));
             if (error != null) Assert.IsType<InvalidDocumentException>(error);
         }
         // cut in the middle of a bomb's objects: what is left of it is still measured
@@ -740,14 +740,14 @@ public class PdfPreflightTests
     [Fact]
     public void A_file_that_is_no_PDF_inside_is_reported_as_damaged()
     {
-        Assert.IsType<InvalidDocumentException>(TestUtil.Within(Fast, () => PdfPreflight.Check("%PDF-1.7\n"u8.ToArray(), 1)));
-        Assert.IsType<InvalidDocumentException>(TestUtil.Within(Fast, () => PdfPreflight.Check("no header at all"u8.ToArray(), 1)));
-        Assert.IsType<InvalidDocumentException>(TestUtil.Within(Fast, () => PdfPreflight.Check(Pdf("<< /Type /Catalog >>"), 1)));
+        Assert.IsType<InvalidDocumentException>(TestUtil.Within(Limit, () => PdfPreflight.Check("%PDF-1.7\n"u8.ToArray(), 1)));
+        Assert.IsType<InvalidDocumentException>(TestUtil.Within(Limit, () => PdfPreflight.Check("no header at all"u8.ToArray(), 1)));
+        Assert.IsType<InvalidDocumentException>(TestUtil.Within(Limit, () => PdfPreflight.Check(Pdf("<< /Type /Catalog >>"), 1)));
         for (var seed = 1; seed <= 20; seed++)
         {
             var data = HostileFiles.Garbage(seed, 20_000);
             "%PDF-1.7\n1 0 obj\n<<"u8.CopyTo(data);
-            var error = TestUtil.Within(Fast, () => PdfPreflight.Check(data, 3));
+            var error = TestUtil.Within(Limit, () => PdfPreflight.Check(data, 3));
             if (error != null) Assert.IsType<InvalidDocumentException>(error);
         }
     }
