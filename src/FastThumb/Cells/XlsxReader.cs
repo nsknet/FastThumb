@@ -295,7 +295,9 @@ internal static class XlsxReader
                     break;
                 case "row":
                     row = Number("r") is { } r ? (int)r - 1 : row + 1;
-                    if (row > MaxRows) return;
+                    // rows past the limit are not kept, but the part is read on: the merges, margins, page setup and breaks
+                    // that follow the rows decide how the kept rows are printed
+                    if (row > MaxRows) break;
                     if (Number("ht") is { } height) sheet.RowHeights[row] = On("customHeight") ? height : height * autoRatio;
                     if (On("hidden")) sheet.HiddenRows.Add(row);
                     break;

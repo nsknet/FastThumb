@@ -91,7 +91,7 @@ internal static class ManagedImages
     {
         try { return read(); }
         catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException or OverflowException or EndOfStreamException
-            or FormatException or InvalidCastException or DivideByZeroException or InvalidOperationException or NullReferenceException)
+            or InvalidDataException or FormatException or InvalidCastException or DivideByZeroException or InvalidOperationException or NullReferenceException)
         {
             throw new InvalidDocumentException($"The image is damaged ({e.GetType().Name}: {e.Message})", e);
         }

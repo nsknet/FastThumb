@@ -161,7 +161,7 @@ internal static class RtfReader
                             if (word is not ("fldrslt" or "shptxt")) state.Destination = "skip";
                         }
                         break;
-                    case '\r' or '\n': EndParagraph(); break; // "\<newline>" is \par
+                    case '\r' or '\n': if (state.Destination.Length == 0) EndParagraph(); break; // "\<newline>" is \par
                 }
                 continue;
             }

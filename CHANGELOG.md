@@ -5,6 +5,46 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Time limit per call**: `ResourceLimits.Timeout`, 60 seconds by default (`null` for none). A call that runs longer
+  fails with `TimeoutException`; the caller's own cancellation still reports `OperationCanceledException`.
+- **PDF pre-flight**: the pages PDFium loads are measured before it is given the file. Nested form XObjects, tiling
+  patterns, soft masks, Type 3 glyphs and annotation appearances are counted every time they run, and painting is
+  weighted by the area it covers. A page beyond the limit, or content that draws itself, fails with
+  `ResourceLimitExceededException` instead of exhausting memory or overflowing the native stack. A PDF that needs a
+  password fails with `UnsupportedFormatException`.
+- **SVG limits**: an SVG whose layers, filter primitives, blurs or filter regions would keep librsvg busy for minutes
+  fails with `ResourceLimitExceededException` before it is drawn.
+
+### Changed
+
+- libvips runs each operation on one thread (`VIPS_CONCURRENCY`, when set, still decides): the sizes of one input are
+  already encoded in parallel, and the thread pool only added hand-over. About a third less CPU.
+- A JPEG is decoded at 1/2, 1/4 or 1/8 of its size when no output needs more (never when the full size is requested).
+- Preview PDF: images repeated across pages are embedded once, font subsets are cut at the highest glyph used, and the
+  content streams are written without intermediate strings.
+- Layout: fonts are cached by value, footer heights once per footer, and pictures once per relationship.
+
+### Fixed
+
+- XLSX and XLSB sheets with more than 20,000 rows kept their merges, margins, page setup and breaks; they were lost
+  and the kept rows were printed at the wrong scale.
+- A header's last word or rule was lost on pages whose footer held an anchored picture or shape, and when a table row
+  holding one moved to the next page.
+- A table cell's background could be drawn over its text after the row moved to a new page.
+- PPTX files whose slide, layout and master relationships form a cycle no longer hang.
+- TIFF images with one strip larger than 50 MB failed although they were within `MaxPixels`.
+- EPUB with repeated manifest ids, MHTML with a quoted boundary or nested multipart parts, and HTML with self-closing
+  skipped tags or a row opened inside a cell were read wrongly or failed.
+- XPS: resource keys in the XPS 1.0 and OpenXPS namespaces, fill rules in abbreviated path data, `..` in absolute part
+  names, repeated document references; the page limit stops reading early.
+- RTF: a line break escaped inside a skipped destination no longer starts an empty paragraph.
+- Bounds and overflow checks in the DOC, MOBI, CHM, HWP, Markdown, TGA, PSD, JPEG 2000, DICOM, EPS, CorelDRAW and
+  Illustrator readers, which could fail on damaged files with exceptions other than `InvalidDocumentException`.
+
 ## [1.6.0] - 2026-11-18
 
 ### Added
@@ -180,6 +220,7 @@ First public release.
 - **Dockerfile** for the command-line tool with fontconfig and metric-compatible fonts.
 - Documentation: architecture, formats, options, security, native components, Linux and fonts, command-line tool.
 
+[Unreleased]: https://github.com/nsknet/FastThumb/compare/v1.6.0...HEAD
 [1.6.0]: https://github.com/nsknet/FastThumb/releases/tag/v1.6.0
 [1.5.0]: https://github.com/nsknet/FastThumb/releases/tag/v1.5.0
 [1.4.0]: https://github.com/nsknet/FastThumb/releases/tag/v1.4.0

@@ -219,6 +219,8 @@ internal static class DicomDecoder
     /// </summary>
     private static byte[] Rle(byte[] frame, Header h)
     {
+        if (h.BitsAllocated is not (8 or 16)) throw new UnsupportedFormatException($"DICOM pixels of {h.BitsAllocated} bits are not read here.");
+        if (h.Samples != 1 && !(h.Samples == 3 && h.BitsAllocated == 8)) throw new UnsupportedFormatException($"DICOM images of {h.Samples} samples a pixel at {h.BitsAllocated} bits are not read here.");
         if (frame.Length < 64) throw new InvalidDocumentException("The DICOM RLE header is cut short.");
         var segments = (int)BinaryPrimitives.ReadUInt32LittleEndian(frame);
         var bytesPerSample = Math.Max(1, h.BitsAllocated / 8);
@@ -268,31 +270,41 @@ internal static class DicomDecoder
         }
         if (h.Samples != 1) throw new UnsupportedFormatException($"DICOM images of {h.Samples} samples a pixel are not read here.");
 
-        // stored bits, sign-extended when signed, then the modality rescale
+        // stored bits, sign-extended when signed, then the modality rescale: computed where needed, not kept per pixel
         var stored = h.BitsStored is > 0 and <= 16 ? h.BitsStored : h.BitsAllocated;
         var mask = (1 << stored) - 1;
-        var values = new double[count];
-        double min = double.MaxValue, max = double.MinValue;
-        for (var i = 0; i < count; i++)
+        var signBit = 1 << (stored - 1);
+        var signMod = 1 << stored;
+        double Sample(ReadOnlySpan<byte> src, int i)
         {
-            if ((i & 0xFFFF) == 0) Guard.Check();
-            int v = bytes == 1 ? raw[i] : U16(raw[(i * 2)..], bigEndian);
+            int v = bytes == 1 ? src[i] : U16(src[(i * 2)..], bigEndian);
             v &= mask;
-            if (h.Signed && (v & (1 << (stored - 1))) != 0) v -= 1 << stored;
-            var x = v * h.Slope + h.Intercept;
-            values[i] = x;
-            if (x < min) min = x;
-            if (x > max) max = x;
+            if (h.Signed && (v & signBit) != 0) v -= signMod;
+            return v * h.Slope + h.Intercept;
         }
         double center, windowWidth;
         if (h.Center is { } c0 && h.Width is { } w0 && w0 >= 1) (center, windowWidth) = (c0, w0);
-        else (center, windowWidth) = ((max + min) / 2 + 0.5, Math.Max(1, max - min + 1));
+        else
+        {
+            double min = double.MaxValue, max = double.MinValue;
+            for (var i = 0; i < count; i++)
+            {
+                if ((i & 0xFFFF) == 0) Guard.Check();
+                var x = Sample(raw, i);
+                if (x < min) min = x;
+                if (x > max) max = x;
+            }
+            (center, windowWidth) = ((max + min) / 2 + 0.5, Math.Max(1, max - min + 1));
+        }
         var invert = h.Photometric == "MONOCHROME1";
+        var denom = windowWidth - 1 == 0 ? 1 : windowWidth - 1;
+        var shift = center - 0.5;
         var grey = new byte[count];
         for (var i = 0; i < count; i++)
         {
+            if ((i & 0xFFFF) == 0) Guard.Check();
             // the linear window function of the standard
-            var y = ((values[i] - (center - 0.5)) / (windowWidth - 1 == 0 ? 1 : windowWidth - 1) + 0.5) * 255;
+            var y = ((Sample(raw, i) - shift) / denom + 0.5) * 255;
             var level = (byte)Clamp(y);
             grey[i] = invert ? (byte)(255 - level) : level;
         }

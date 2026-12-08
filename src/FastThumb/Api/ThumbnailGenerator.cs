@@ -111,14 +111,14 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
     {
         if (data.Length > Options.Limits.MaxInputBytes) throw Thumbnailer.TooLarge(Options);
         var array = AsArray(data);
-        return Run("generate", array.Length, () => Thumbnailer.Create(array, Extension(fileName), Options), cancellationToken);
+        return Run("generate", array.Length, () => Thumbnailer.Create(array, Extension(fileName), Options), cancellationToken, Options.Limits.Timeout);
     }
 
     /// <inheritdoc />
     public ThumbnailResult Generate(Stream stream, string? fileName = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return Run("generate", null, () => Thumbnailer.Create(stream, Extension(fileName), Options), cancellationToken);
+        return Run("generate", null, () => Thumbnailer.Create(stream, Extension(fileName), Options), cancellationToken, Options.Limits.Timeout);
     }
 
     /// <inheritdoc />
@@ -145,14 +145,14 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
     {
         if (data.Length > Options.Limits.MaxInputBytes) throw Thumbnailer.TooLarge(Options);
         var array = AsArray(data);
-        return Run("inspect", array.Length, () => Inspector.Inspect(array, Extension(fileName), Options), cancellationToken);
+        return Run("inspect", array.Length, () => Inspector.Inspect(array, Extension(fileName), Options), cancellationToken, Options.Limits.Timeout);
     }
 
     /// <inheritdoc />
     public DocumentInfo Inspect(Stream stream, string? fileName = null, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
-        return Run("inspect", null, () => Inspector.Inspect(stream, Extension(fileName), Options), cancellationToken);
+        return Run("inspect", null, () => Inspector.Inspect(stream, Extension(fileName), Options), cancellationToken, Options.Limits.Timeout);
     }
 
     /// <inheritdoc />
@@ -174,13 +174,16 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
     /// <summary>
     /// Runs one call with its cancellation in scope, the public exception types at the boundary, and a trace and metrics.
     /// </summary>
-    private static T Run<T>(string operation, long? inputBytes, Func<T> work, CancellationToken cancellationToken) where T : class
+    private static T Run<T>(string operation, long? inputBytes, Func<T> work, CancellationToken cancellationToken, TimeSpan? timeout) where T : class
     {
         cancellationToken.ThrowIfCancellationRequested();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         using var activity = Telemetry.Start(operation, inputBytes);
+        // the time limit is a cancellation of its own: everything that stops for the caller's token stops for it too
+        using var deadline = timeout is { } limit ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
+        if (timeout is { } after) deadline!.CancelAfter(after);
         var previous = Guard.Cancellation;
-        Guard.Cancellation = cancellationToken;
+        Guard.Cancellation = deadline?.Token ?? cancellationToken;
         try
         {
             var result = work();
@@ -189,7 +192,12 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
         }
         catch (Exception e)
         {
-            var thrown = e is OperationCanceledException && cancellationToken.IsCancellationRequested ? e : Translate(e) ?? e;
+            var timedOut = e is OperationCanceledException && !cancellationToken.IsCancellationRequested && deadline is { IsCancellationRequested: true };
+            var thrown = timedOut ? new TimeoutException($"The file took longer than {timeout!.Value.TotalSeconds:0.#} s (ResourceLimits.Timeout).", e)
+                // the caller's own cancellation comes back with the caller's token, not the one linked to the time limit
+                : e is OperationCanceledException cancelled && cancellationToken.IsCancellationRequested
+                    ? cancelled.CancellationToken == cancellationToken ? e : new OperationCanceledException(e.Message, e, cancellationToken)
+                : Translate(e) ?? e;
             Telemetry.Failed(activity, operation, started, thrown);
             if (ReferenceEquals(thrown, e)) throw;
             throw thrown;

@@ -20,10 +20,12 @@ internal sealed class Paginator
     private float _top;
     private readonly float _bottom;
     private int _floats;                      // floating objects already placed at the bottom of the current page's z-order
-    private readonly Dictionary<RunProps, (SKFont Font, LineMetrics Metrics)> _fonts = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<(string Font, float Size, bool Bold, bool Italic), (SKFont Font, LineMetrics Metrics)> _fonts = new();
     private readonly Dictionary<(SKTypeface Face, float Size), (SKFont Font, LineMetrics Metrics)> _fontsByFace = new();
     // per-document shaping cache: the same word in the same font is measured once (documents repeat words heavily)
     private readonly Dictionary<(SKFont Font, string Text), (ushort[] Glyphs, float[] Advances, float Width)> _words = new();
+    private readonly Dictionary<string, SKImage?> _images = new(StringComparer.Ordinal);
+    private float? _firstFooterHeight, _defaultFooterHeight;
     private PageScene _scene = null!;
     private int _cellDepth;
     private int _lineBudget = int.MaxValue;   // box mode: lines still allowed in the current box
@@ -56,12 +58,13 @@ internal sealed class Paginator
         _scene = scene;
         _lineBudget = maxLines;
         var mark = scene.Count;
+        var floats = _floats;
         var y = box.Top;
         Layout(blocks, box.Left, box.Width, ref y);
         if (anchor == 0) return;
         var offset = (box.Height - (y - box.Top)) * (anchor == 1 ? 0.5f : 1f);
         if (Math.Abs(offset) < 0.5f) return;
-        scene.Truncate(mark); // second pass at the anchored position (the word cache makes it cheap)
+        Rewind(mark, floats); // second pass at the anchored position (the word cache makes it cheap)
         _lineBudget = maxLines;
         y = box.Top + offset;
         Layout(blocks, box.Left, box.Width, ref y);
@@ -104,11 +107,19 @@ internal sealed class Paginator
             }
             if (_source is IPageDecorations bottom && bottom.Footer(first) is { Count: > 0 } footer)
             {
-                var mark = _scene.Count;
-                var y = 0f;
-                Layout(footer, left, width, ref y);       // measuring pass
-                _scene.Truncate(mark);
-                y = Math.Max(page.Height - bottom.FooterDistance - y, page.Height * 0.5f);
+                ref var cachedHeight = ref (first ? ref _firstFooterHeight : ref _defaultFooterHeight);
+                float footerHeight;
+                if (cachedHeight is { } known) footerHeight = known;
+                else
+                {
+                    var mark = _scene.Count;
+                    var floats = _floats;
+                    var measured = 0f;
+                    Layout(footer, left, width, ref measured);       // measuring pass (once per footer kind)
+                    Rewind(mark, floats);
+                    cachedHeight = footerHeight = measured;
+                }
+                var y = Math.Max(page.Height - bottom.FooterDistance - footerHeight, page.Height * 0.5f);
                 Layout(footer, left, width, ref y);
             }
         }
@@ -116,9 +127,25 @@ internal sealed class Paginator
         return true;
     }
 
+    /// <summary>
+    /// Takes back a pass that is being redone (a measuring pass, a row moved to the next page): everything drawn after
+    /// <paramref name="mark"/>, and first the underlays of floating objects it put at the bottom of the page. Those sit
+    /// below the mark and move it up, so truncating alone would leave them on the page and cut off the op before the mark.
+    /// </summary>
+    private void Rewind(int mark, int floats)
+    {
+        if (_floats > floats)
+        {
+            _scene.RemoveRange(floats, _floats - floats);
+            _floats = floats;
+        }
+        _scene.Truncate(mark);
+    }
+
     private (SKFont Font, LineMetrics Metrics) FontOf(RunProps props)
     {
-        if (_fonts.TryGetValue(props, out var hit)) return hit;
+        var propKey = (props.Font, props.Size, props.Bold, props.Italic);
+        if (_fonts.TryGetValue(propKey, out var hit)) return hit;
         var key = (FontCache.Get(props), props.Size);
         if (!_fontsByFace.TryGetValue(key, out hit))
         {
@@ -128,7 +155,15 @@ internal sealed class Paginator
             _fontsByFace[key] = hit = (font, new LineMetrics(metrics.Ascent, metrics.Descent, metrics.Leading));
         }
         // a stand-in face keeps the requested family's line spacing (Segoe UI set in Liberation Sans still spaces like Segoe UI)
-        return _fonts[props] = (hit.Font, FontCache.LineSpacing(props) is { } original ? original.Scale(props.Size) : hit.Metrics);
+        return _fonts[propKey] = (hit.Font, FontCache.LineSpacing(props) is { } original ? original.Scale(props.Size) : hit.Metrics);
+    }
+
+    private SKImage? LoadImage(string relationshipId)
+    {
+        if (_images.TryGetValue(relationshipId, out var hit)) return hit;
+        var image = _source.LoadImage(relationshipId);
+        if (image != null) _document.Own(image);
+        return _images[relationshipId] = image;
     }
 
     private (ushort[] Glyphs, float[] Advances, float Width) Shape(SKFont font, string text)
@@ -363,8 +398,8 @@ internal sealed class Paginator
             {
                 if (token.Image != null)
                 {
-                    if (_source.LoadImage(token.Image.RelationshipId) is { } image)
-                        _scene.Image(_document.Own(image), new SKRect(cursor, baseline - token.Ascent, cursor + token.Width, baseline));
+                    if (LoadImage(token.Image.RelationshipId) is { } image)
+                        _scene.Image(image, new SKRect(cursor, baseline - token.Ascent, cursor + token.Width, baseline));
                 }
                 else if (token.Glyphs is { Length: > 0 } && !token.Space)
                 {
@@ -420,7 +455,7 @@ internal sealed class Paginator
         var top = f.AlignV switch { "center" => vertical.Start + (vertical.Extent - f.Height) / 2, "bottom" => vertical.Start + vertical.Extent - f.Height, "top" => vertical.Start, _ => vertical.Start + f.Y };
         var box = SKRect.Create(left, top, f.Width, f.Height);
         if (f.Fill is { } fill) _scene.InsertFill(_floats++, box, fill);
-        if (f.RelationshipId != null && _source.LoadImage(f.RelationshipId) is { } image) _scene.InsertImage(_floats++, _document.Own(image), box);
+        if (f.RelationshipId != null && LoadImage(f.RelationshipId) is { } image) _scene.InsertImage(_floats++, image, box);
         if (f.Text is { Count: > 0 })
         {
             // text box content: laid out inside the box like a table cell (never breaks the page)
@@ -488,6 +523,7 @@ internal sealed class Paginator
         {
             var row = table.Rows[r];
             var mark = _scene.Count;
+            var floats = _floats;
             var rowTop = y;
             var rowBottom = LayoutRow(table, row, edges, total, origin, rowTop, out var stop);
             if (stop) return true;
@@ -495,8 +531,9 @@ internal sealed class Paginator
             // row does not fit on what is left of the page: redo it at the top of the next one
             if (rowBottom > _bottom + 0.5f && rowTop > _top + 0.5f && _cellDepth == 0)
             {
-                _scene.Truncate(mark);
+                Rewind(mark, floats);
                 if (!NewPage()) return true;
+                mark = _scene.Count;
                 rowTop = _top;
                 rowBottom = LayoutRow(table, row, edges, total, origin, rowTop, out stop);
                 if (stop) return true;

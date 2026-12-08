@@ -101,6 +101,7 @@ internal static class Inspector
 
     private static DocumentInfo Pdf(byte[] data)
     {
+        PdfPreflight.Check(data, 1);   // PDFium loads page 1 for its size
         var (count, width, height, meta) = Pdfium.Inspect(data);
         return new DocumentInfo(DocumentFormat.Pdf)
         {

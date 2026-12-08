@@ -192,12 +192,13 @@ internal static class XlsbReader
                     break;
                 case 0 when b.Length >= 12:                                                                   // BrtRowHdr
                     row = BinaryPrimitives.ReadInt32LittleEndian(b);
-                    if (row > MaxRows) return;
+                    // rows past the limit are not kept, but the part is read on (merges and page setup follow the rows)
+                    if (row > MaxRows) break;
                     var height = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(8)) / 20f;
                     if (height > 0) sheet.RowHeights[row] = (b[11] & 0x20) != 0 ? height : height * autoRatio;
                     if ((b[11] & 0x10) != 0) sheet.HiddenRows.Add(row);
                     break;
-                case >= 1 and <= 11 when b.Length >= 8 && row >= 0:                                           // cells: column, style, then the value
+                case >= 1 and <= 11 when b.Length >= 8 && row is >= 0 and <= MaxRows:                                           // cells: column, style, then the value
                     if (BinaryPrimitives.ReadInt32LittleEndian(b) is < 0 or > SheetSnapshot.MaxColumn) break;     // past the kept columns
                     var cell = sheet.Cell(row, BinaryPrimitives.ReadInt32LittleEndian(b));
                     var styleIndex = (int)(BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(4)) & 0xFFFFFF);

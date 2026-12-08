@@ -136,6 +136,7 @@ internal static class AiPaths
             ("%%BeginDocument"u8.ToArray(), "%%EndDocument"u8.ToArray()),
             ("%%BeginPreview"u8.ToArray(), "%%EndPreview"u8.ToArray()),
             ("%%BeginPhotoshop"u8.ToArray(), "%EndPhotoshop"u8.ToArray()),
+            ("%BeginPhotoshop"u8.ToArray(), "%EndPhotoshop"u8.ToArray()),
         ];
 
         public void Run(ReadOnlySpan<byte> ps)

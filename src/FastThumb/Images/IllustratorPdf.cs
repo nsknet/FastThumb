@@ -35,7 +35,8 @@ internal static class IllustratorPdf
         {
             var rest = d[(at + "xmpGImg:image"u8.Length)..];
             ReadOnlySpan<byte> text = default;
-            if (rest.Length > 0 && rest[0] == '>')
+            if (at > 0 && d[at - 1] == '/') { /* closing tag </xmpGImg:image> */ }
+            else if (rest.Length > 0 && rest[0] == '>')
             {
                 var end = rest.IndexOf("</xmpGImg:image"u8);
                 if (end > 0) text = rest[1..end];

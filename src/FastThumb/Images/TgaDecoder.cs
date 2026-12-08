@@ -54,23 +54,33 @@ internal static class TgaDecoder
         var pixelBytes = (bits + 7) / 8;
         var greyscale = (type & ~8) == 3;
 
-        // the colour map, as RGBA
+        // the colour map, as RGBA (only indexed type 1/9 uses it; type 2/3 may still carry an unused reference palette)
+        var mapped = (type & ~8) == 1;
         var offset = HeaderSize + data[0];
         byte[]? palette = null;
         var first = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(3));
         if (data[1] == 1)
         {
             int count = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(5)), entryBytes = (data[7] + 7) / 8;
-            palette = new byte[count * 4];
-            for (var i = 0; i < count; i++) Colour(data.AsSpan(offset + i * entryBytes, entryBytes), data[7], palette.AsSpan(i * 4, 4));
+            if (mapped)
+            {
+                palette = new byte[count * 4];
+                for (var i = 0; i < count; i++) Colour(data.AsSpan(offset + i * entryBytes, entryBytes), data[7], palette.AsSpan(i * 4, 4));
+            }
             offset += count * entryBytes;
         }
 
         // every pixel as stored (run-length packets expanded), in file order
         var count32 = (long)width * height;
-        var stored = new byte[count32 * pixelBytes];
-        if ((type & 8) == 0) data.AsSpan(offset, stored.Length).CopyTo(stored);
-        else Unpack(data.AsSpan(offset), stored, pixelBytes);
+        var storedLen = (int)(count32 * pixelBytes);
+        ReadOnlySpan<byte> stored;
+        if ((type & 8) == 0) stored = data.AsSpan(offset, storedLen);
+        else
+        {
+            var unpacked = new byte[storedLen];
+            Unpack(data.AsSpan(offset), unpacked, pixelBytes);
+            stored = unpacked;
+        }
 
         // grey + alpha is 16 bits; colour has alpha when the descriptor gives it bits and the pixel (or palette entry) has room for it.
         // An alpha band that is all zero is dropped: many writers leave it unset, and the picture is meant to be opaque.
@@ -88,7 +98,7 @@ internal static class TgaDecoder
             var row = topDown ? y : height - 1 - y;
             for (var x = 0; x < width; x++)
             {
-                var source = stored.AsSpan((y * width + x) * pixelBytes, pixelBytes);   // at most MaxPixels x 4: within int
+                var source = stored.Slice((y * width + x) * pixelBytes, pixelBytes);   // at most MaxPixels x 4: within int
                 var column = rightToLeft ? width - 1 - x : x;
                 var target = pixels.AsSpan((row * width + column) * bands, bands);
                 if (greyscale)

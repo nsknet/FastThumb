@@ -99,7 +99,7 @@ internal static class CdrPreview
             var width = BinaryPrimitives.ReadInt32LittleEndian(dib[4..]);
             var height = BinaryPrimitives.ReadInt32LittleEndian(dib[8..]);
             int planes = BinaryPrimitives.ReadUInt16LittleEndian(dib[12..]), bits = BinaryPrimitives.ReadUInt16LittleEndian(dib[14..]);
-            if (width is <= 0 or > 65535 || height == 0 || Math.Abs(height) > 65535 || planes != 1 || bits is not (1 or 4 or 8 or 16 or 24 or 32)) continue;
+            if (width is <= 0 or > 65535 || height == 0 || height == int.MinValue || Math.Abs(height) > 65535 || planes != 1 || bits is not (1 or 4 or 8 or 16 or 24 or 32)) continue;
             var compression = BinaryPrimitives.ReadUInt32LittleEndian(dib[16..]);
             var used = BinaryPrimitives.ReadUInt32LittleEndian(dib[32..]);
             long colours = used is > 0 and <= 256 ? used : bits <= 8 ? 1L << bits : 0;

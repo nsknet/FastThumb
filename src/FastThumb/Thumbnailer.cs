@@ -24,6 +24,11 @@ internal static class Thumbnailer
     static Thumbnailer()
     {
         NetVips.Cache.Max = 0;
+        // libvips splits every operation over a pool of one thread per core. The pictures here are small pipelines (one
+        // resize, one single-threaded encoder), the sizes of one input already run side by side and so do the inputs of a
+        // service: the pool only adds hand-over and idle spinning (measured: a third less CPU and about 15% less time with
+        // one thread). VIPS_CONCURRENCY, when set, still decides.
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("VIPS_CONCURRENCY"))) NetVips.NetVips.Concurrency = 1;
         // loaders libvips itself marks as unfit for untrusted input are refused (defence in depth: of those the current build
         // has only SVG). SVG is wanted and stays: librsvg reads a buffer with no base URI, so it cannot reach other files,
         // and its declared size goes through the MaxPixels check like any image.
@@ -69,6 +74,9 @@ internal static class Thumbnailer
 
         if (format == DocumentFormat.Pdf)
         {
+            // PDFium has no limit on the work of a page and takes the process down with it: the pages it is about to
+            // load (page 1 is the one drawn, text is read from the first ones) are measured first
+            PdfPreflight.Check(data, want.Text ? options.MaxPages ?? DefaultMaxTextPages : 1);
             List<string>? texts = null;
             var count = 0;
             if (want.Text) texts = Pdfium.PageTexts(data, options.MaxPages ?? DefaultMaxTextPages, out count);
@@ -425,9 +433,61 @@ internal static class Thumbnailer
             return NetVips.Image.NewFromMemoryCopy(decoded.GetPixels(), (ulong)decoded.ByteCount, decoded.Width, decoded.Height, 4, NetVips.Enums.BandFormat.Uchar)
                 .Copy(interpretation: NetVips.Enums.Interpretation.Srgb);
         }
-        try { CheckPixels(image.Width, image.Height, maxPixels); }
+        try
+        {
+            CheckPixels(image.Width, image.Height, maxPixels);
+            // librsvg cannot be stopped once it draws: what would take it minutes is refused here
+            if (Images.SvgLimits.IsSvg(data)) Images.SvgLimits.Check(data, image.Width, image.Height);
+        }
         catch { image.Dispose(); throw; }
-        return image;
+        // Single-strip LZW/Deflate TIFFs (e.g. 25 MP RGB = 75 MB) exceed libvips' default 50 MB strip cap even though
+        // MaxInputBytes and MaxPixels have already been checked above: re-open with unlimited=true. Only pictures whose
+        // decoded size can reach that cap: smaller ones keep libtiff's own limits as a second line of defence.
+        var bytesPerSample = image.Format switch
+        {
+            NetVips.Enums.BandFormat.Uchar or NetVips.Enums.BandFormat.Char => 1,
+            NetVips.Enums.BandFormat.Ushort or NetVips.Enums.BandFormat.Short => 2,
+            NetVips.Enums.BandFormat.Double or NetVips.Enums.BandFormat.Complex => 8,
+            NetVips.Enums.BandFormat.Dpcomplex => 16,
+            _ => 4,
+        };
+        if ((long)image.Width * image.Height * image.Bands * bytesPerSample > 50L * 1024 * 1024
+            && data.Length >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0)
+                                    || (data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42)))
+        {
+            try
+            {
+                var unlimited = NetVips.Image.TiffloadBuffer(data, unlimited: true);
+                image.Dispose();
+                return unlimited;
+            }
+            catch (NetVips.VipsException) { }
+        }
+        return ShrunkJpeg(data, image, request) ?? image;
+    }
+
+    /// <summary>
+    /// A JPEG decoded at 1/2, 1/4 or 1/8 of its size when that still serves every requested output (never when the full size
+    /// is asked for): the decoder then runs a smaller inverse DCT and every later step handles a fraction of the pixels.
+    /// Shrinking in the decoder is a block average, which sharpens, so a factor of two is left for the resampling filter,
+    /// as libvips' own thumbnail operation does. Null when the picture is not a JPEG or must be decoded whole.
+    /// </summary>
+    private static NetVips.Image? ShrunkJpeg(byte[] data, NetVips.Image header, Images.DecodeRequest request)
+    {
+        if (data.Length < 3 || data[0] != 0xFF || data[1] != 0xD8 || data[2] != 0xFF) return null;
+        // the request is about the upright picture: orientations 5 to 8 swap the sides
+        var swap = header.GetTypeOf("orientation") != 0 && header.Get("orientation") is int orientation && orientation >= 5;
+        foreach (var shrink in (ReadOnlySpan<int>)[8, 4, 2])
+        {
+            int width = (header.Width + shrink - 1) / shrink / 2, height = (header.Height + shrink - 1) / shrink / 2;
+            if (!request.BigEnough(swap ? height : width, swap ? width : height)) continue;
+            NetVips.Image small;
+            try { small = NetVips.Image.JpegloadBuffer(data, shrink: shrink); }
+            catch (NetVips.VipsException) { return null; }
+            header.Dispose();
+            return small;
+        }
+        return null;
     }
 
     private static Encoded Save(NetVips.Image image, ThumbnailOptions options)
@@ -527,11 +587,28 @@ internal static class Thumbnailer
     /// and each size is cut from that copy ("full" needs every pixel anyway). Nothing is enlarged beyond the original.
     /// </summary>
     /// <returns>The placeholder, if requested.</returns>
+    /// <summary>
+    /// The pixels of a picture, decoded now. libvips decodes lazily and knows nothing of the call's cancellation or time
+    /// limit: while it works, the cancellation marks the picture as killed, which stops libvips at its next block of rows
+    /// (an SVG with thousands of full-size layers is drawn band by band and stops between two bands).
+    /// </summary>
+    private static NetVips.Image Pixels(NetVips.Image original, NetVips.Image upright)
+    {
+        var cancellation = Guard.Cancellation;
+        using var kill = cancellation.Register(() =>
+        {
+            try { upright.SetKill(true); original.SetKill(true); }
+            catch (Exception e) when (e is NetVips.VipsException or ObjectDisposedException) { }
+        });
+        try { return upright.CopyMemory(); }
+        catch (NetVips.VipsException) when (cancellation.IsCancellationRequested) { throw new OperationCanceledException(cancellation); }
+    }
+
     private static ThumbnailPlaceholder? EncodeImage(NetVips.Image original, List<Thumbnail> images, ThumbnailOptions options, Wanted want)
     {
         CheckPixels(original.Width, original.Height, options.Limits.MaxPixels);   // video frames come here straight from the decoder
         using var upright = original.Autorot();
-        using var cached = upright.CopyMemory();
+        using var cached = Pixels(original, upright);
         var placeholder = want.Placeholder ? Placeholder(cached) : null;
         if (!want.Images) return placeholder;
 

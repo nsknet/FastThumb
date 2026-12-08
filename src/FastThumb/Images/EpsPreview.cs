@@ -119,8 +119,8 @@ internal static class EpsPreview
         if (depth is not (1 or 2 or 4 or 8) || depth < minDepth) return null;
         request.Check(width, height);
         var body = Body(ps, at, "%%EndPreview"u8);
-        var rowBytes = (width * depth + 7) / 8;
-        var packed = Hex(body, rowBytes * height);   // within MaxPixels
+        var rowBytes = (int)(((long)width * depth + 7) / 8);
+        var packed = Hex(body, checked(rowBytes * height));   // within MaxPixels
         var pixels = new byte[(long)width * height];
         var max = (1 << depth) - 1;
         for (var y = 0; y < height; y++)
@@ -217,6 +217,7 @@ internal static class EpsPreview
     private static byte[] Hex(ReadOnlySpan<byte> text, int? size)
     {
         var output = new byte[size ?? text.Length / 2];
+        if (output.Length == 0) return output;
         int o = 0, high = -1;
         foreach (var c in text)
         {

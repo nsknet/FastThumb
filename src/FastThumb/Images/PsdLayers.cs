@@ -53,15 +53,14 @@ internal static class PsdLayers
     {
         public byte At(int x, int y)
         {
-            x -= Left;
-            y -= Top;
-            return x >= 0 && y >= 0 && x < Width && y < Height ? Values[y * Width + x] : Outside;
+            long dx = (long)x - Left, dy = (long)y - Top;
+            return dx >= 0 && dy >= 0 && dx < Width && dy < Height ? Values[dy * Width + dx] : Outside;
         }
     }
 
     private static uint Key(string key) => BinaryPrimitives.ReadUInt32BigEndian(System.Text.Encoding.ASCII.GetBytes(key));
 
-    private static readonly uint Multiply = Key("mul "), Screen = Key("scrn"), Overlay = Key("over"), Darken = Key("dark"), Lighten = Key("lite"), Pass = Key("pass");
+    private static readonly uint Normal = Key("norm"), Multiply = Key("mul "), Screen = Key("scrn"), Overlay = Key("over"), Darken = Key("dark"), Lighten = Key("lite"), Pass = Key("pass");
 
     /// <summary>
     /// The layers composited, as RGBA, or an exception when they cannot be (32-bit samples, a colour mode without layers,
@@ -168,6 +167,22 @@ internal static class PsdLayers
                 var alphaS = a / 255f * opacity;
                 if (alphaS <= 0) continue;
                 var t = ((long)y * width + x) * 4;
+                if (target[t + 3] == 0)
+                {
+                    target[t] = source[s];
+                    target[t + 1] = source[s + 1];
+                    target[t + 2] = source[s + 2];
+                    target[t + 3] = (byte)Math.Clamp(MathF.Round(alphaS * 255), 0, 255);
+                    continue;
+                }
+                if (alphaS >= 1f && mode == Normal)
+                {
+                    target[t] = source[s];
+                    target[t + 1] = source[s + 1];
+                    target[t + 2] = source[s + 2];
+                    target[t + 3] = 255;
+                    continue;
+                }
                 var alphaB = target[t + 3] / 255f;
                 var alphaO = alphaS + alphaB * (1 - alphaS);
                 for (var c = 0; c < 3; c++)
@@ -236,16 +251,17 @@ internal static class PsdLayers
     private static Plane? Mask(byte[] data, Layer layer, int depth, bool large, int canvasWidth, int canvasHeight)
     {
         if (!layer.HasMask) return null;
-        int w = layer.MaskRight - layer.MaskLeft, h = layer.MaskBottom - layer.MaskTop;
+        long wLong = (long)layer.MaskRight - layer.MaskLeft, hLong = (long)layer.MaskBottom - layer.MaskTop;
         var at = layer.Data;
         foreach (var (id, length) in layer.Channels)
         {
             if (id == -2)
             {
                 // an empty mask rectangle is all the default colour; one far larger than the canvas is not worth decoding
-                if (w <= 0 || h <= 0) return new Plane([], 0, 0, 0, 0, layer.MaskDefault);
-                if ((long)w * h > 4L * canvasWidth * canvasHeight + 1_000_000)
+                if (wLong <= 0 || hLong <= 0) return new Plane([], 0, 0, 0, 0, layer.MaskDefault);
+                if (wLong > 300_000 || hLong > 300_000 || wLong * hLong > 4L * canvasWidth * canvasHeight + 1_000_000)
                     throw new UnsupportedFormatException("A PSD layer mask is far larger than the picture.");
+                int w = (int)wLong, h = (int)hLong;
                 return new Plane(Channel(data, at, length, w, h, depth, large), layer.MaskLeft, layer.MaskTop, w, h, layer.MaskDefault);
             }
             at += length;
@@ -385,7 +401,7 @@ internal static class PsdLayers
             at += 12;
             var extraLength = Length(d, ref at, false, end);
             var extraEnd = at + extraLength;
-            Extra(d[..extraEnd], at, layer);
+            Extra(d[..extraEnd], at, layer, large);
             at = extraEnd;
             layers.Add(layer);
         }
@@ -405,7 +421,7 @@ internal static class PsdLayers
     }
 
     /// <summary>The extra data of a layer record: mask, blending ranges, name, then the additional information read here (lsct, lsdk, iOpa).</summary>
-    private static void Extra(ReadOnlySpan<byte> d, int at, Layer layer)
+    private static void Extra(ReadOnlySpan<byte> d, int at, Layer layer, bool large)
     {
         var end = d.Length;
         var maskLength = Length(d, ref at, false, end);
@@ -426,17 +442,27 @@ internal static class PsdLayers
         at += (d[at] + 4) & ~3;                                                      // the Pascal name, padded to 4 bytes
         while (at + 12 <= end)
         {
-            if (!d.Slice(at, 4).SequenceEqual("8BIM"u8) && !d.Slice(at, 4).SequenceEqual("8B64"u8)) break;
+            if (!d.Slice(at, 4).SequenceEqual("8BIM"u8) && !d.Slice(at, 4).SequenceEqual("8B64"u8))
+            {
+                if (d[at] == 0) { at++; continue; } // alignment padding after an odd-length block (e.g. 1-byte iOpa)
+                break;
+            }
             var key = BinaryPrimitives.ReadUInt32BigEndian(d[(at + 4)..]);
             at += 8;
-            var length = Length(d, ref at, false, end);
+            var wide = large && (key == Key("LMsk") || key == Key("FMsk") || key == Key("lnk2") || key == Key("FEid") || key == Key("FXid") || key == Key("PxSD"));
+            var length = Length(d, ref at, wide, end);
             if ((key == Key("lsct") || key == Key("lsdk")) && length >= 4)
             {
                 layer.Section = BinaryPrimitives.ReadInt32BigEndian(d[at..]);
-                if (length >= 12 && d.Slice(at + 4, 4).SequenceEqual("8BIM"u8)) layer.PassThrough = BinaryPrimitives.ReadUInt32BigEndian(d[(at + 8)..]) == Pass;
+                if (length >= 12 && d.Slice(at + 4, 4).SequenceEqual("8BIM"u8))
+                {
+                    var groupBlend = BinaryPrimitives.ReadUInt32BigEndian(d[(at + 8)..]);
+                    layer.PassThrough = groupBlend == Pass;
+                    if (!layer.PassThrough) layer.Blend = groupBlend;
+                }
             }
             else if (key == Key("iOpa") && length >= 1) layer.Fill = d[at];
-            at += length;
+            at += length;   // padding a writer added after an odd length is skipped at the top of the loop
         }
         if (layer.Blend == Pass) layer.PassThrough = true;
     }

@@ -231,8 +231,10 @@ internal sealed class Codestream
         var wide = Components.Length >= 257;
         int ComponentIndex(ref ReadOnlySpan<byte> rest)
         {
+            var need = wide ? 2 : 1;
+            if (rest.Length < need) throw new InvalidDocumentException("A JPEG 2000 marker is too short.");
             int c = wide ? BinaryPrimitives.ReadUInt16BigEndian(rest) : rest[0];
-            rest = rest[(wide ? 2 : 1)..];
+            rest = rest[need..];
             if (c >= Components.Length) throw new InvalidDocumentException("A JPEG 2000 marker names a component that does not exist.");
             return c;
         }

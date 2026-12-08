@@ -35,6 +35,7 @@ internal static class MobiReader
         using var text = new MemoryStream();
         for (var r = 1; r <= textRecords && r < records && text.Length < MaxText; r++)   // records may overlap: the text is capped
         {
+            if (offsets[r] < 0 || offsets[r] > data.Length || offsets[r + 1] < offsets[r] || offsets[r + 1] > data.Length) continue;
             var record = data.AsSpan(offsets[r], offsets[r + 1] - offsets[r]);
             var length = record.Length;
             // trailing entries: one backward-encoded size per set flag bit above bit 0, then the multibyte-overlap byte
@@ -52,7 +53,8 @@ internal static class MobiReader
             }
             if ((extraFlags & 1) != 0 && length > 0) length -= Math.Min((record[length - 1] & 3) + 1, length);
             record = record[..length];
-            if (compression == 1) text.Write(record); else PalmDoc(record, text);
+            if (compression == 1) text.Write(record[..Math.Min(record.Length, (int)Math.Max(0, MaxText - text.Length))]);
+            else PalmDoc(record, text);
         }
         return new StaticSource(PageSetup.Default, HtmlReader.ParseBlocks(encoding.GetString(text.ToArray())));
     }
@@ -72,6 +74,7 @@ internal static class MobiReader
             {
                 var pair = ((b << 8) | input[i++]) & 0x3FFF;
                 int distance = pair >> 3, count = (pair & 7) + 3;
+                if (distance == 0) continue;
                 for (var k = 0; k < count; k++)
                 {
                     var from = output.Length - distance;
@@ -130,7 +133,9 @@ internal static class ChmReader
         int I32(int at) => BinaryPrimitives.ReadInt32LittleEndian(data.AsSpan(at));
 
         var version = I32(4);
-        var directory = (int)L64(0x48);
+        var dirOffset = L64(0x48);
+        if (dirOffset < 0 || dirOffset + 0x30 > data.Length) throw new InvalidDataException("CHM directory not found");
+        var directory = (int)dirOffset;
         var contentOffset = version >= 3 ? L64(0x58) : directory + L64(0x50);
         if (!data.AsSpan(directory, 4).SequenceEqual("ITSP"u8)) throw new InvalidDataException("CHM directory not found");
         int headerLength = I32(directory + 8), chunkSize = I32(directory + 0x10), chunks = I32(directory + 0x2C);
@@ -145,7 +150,14 @@ internal static class ChmReader
             if (chunk + chunkSize > data.Length || !data.AsSpan(chunk, 4).SequenceEqual("PMGL"u8)) continue;
             var end = chunk + chunkSize - Math.Clamp(I32(chunk + 4), 0, chunkSize - 0x14);   // free space at the end of the chunk
             var at = chunk + 0x14;
-            long EncInt() { long value = 0; byte b; do { b = data[at++]; value = (value << 7) | (uint)(b & 0x7F); } while ((b & 0x80) != 0 && at < end); return value; }
+            long EncInt()
+            {
+                if (at >= end) return 0;
+                long value = 0;
+                byte b;
+                do { b = data[at++]; value = (value << 7) | (uint)(b & 0x7F); } while ((b & 0x80) != 0 && at < end);
+                return value;
+            }
             while (at < end)
             {
                 var nameLength = (int)EncInt();
@@ -178,16 +190,20 @@ internal static class ChmReader
             var blockLength = (int)BinaryPrimitives.ReadInt64LittleEndian(reset.AsSpan(0x20));
             // LZX frames are 32 KB; windows 2^15 to 2^21 (the decoder allocates the window from this)
             var windowBits = System.Numerics.BitOperations.Log2((uint)windowSize);
-            if (blockLength != 0x8000 || windowBits is < 15 or > 21) throw new InvalidDataException("CHM: unsupported LZX parameters");
-            var resetEvery = (int)Math.Max(1, resetInterval / Math.Max(1, windowSize / 2) * Math.Max(1, windowsPerReset));
+            if (blockLength != 0x8000 || windowBits is < 15 or > 21 || total < 0 || blockCount < 0 || tableOffset < 0)
+                throw new InvalidDataException("CHM: unsupported LZX parameters");
+            var resetEveryLong = Math.Max(1L, resetInterval / Math.Max(1L, windowSize / 2) * Math.Max(1L, windowsPerReset));
+            var resetEvery = (int)Math.Min(resetEveryLong, int.MaxValue);
 
             var lzx = new Lzx(windowBits);
             var output = new byte[Math.Min(total, 64L * 1024 * 1024)];
             for (var b = 0; b < blockCount && (long)b * blockLength < output.Length; b++)
             {
+                if (tableOffset + (long)(b + 1) * 8 > reset.Length) break;
                 var from = BinaryPrimitives.ReadInt64LittleEndian(reset.AsSpan(tableOffset + b * 8));
-                var to = b + 1 < blockCount ? BinaryPrimitives.ReadInt64LittleEndian(reset.AsSpan(tableOffset + (b + 1) * 8)) : content.Length;
-                if (from >= content.Length) break;
+                var to = b + 1 < blockCount && tableOffset + (long)(b + 2) * 8 <= reset.Length
+                    ? BinaryPrimitives.ReadInt64LittleEndian(reset.AsSpan(tableOffset + (b + 1) * 8)) : content.Length;
+                if (from < 0 || from >= content.Length || to < from) break;
                 if (b % resetEvery == 0) lzx.Reset();
                 var size = (int)Math.Min(blockLength, output.Length - (long)b * blockLength);
                 // a compressed 32 KB frame is never much larger: the table cannot make each frame re-read the whole section

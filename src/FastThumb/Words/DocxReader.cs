@@ -24,7 +24,6 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     private readonly ParaProps _defaultPara = new();
     private readonly RunProps _defaultRun = new();
     private string? _defaultParaStyle;
-    private Dictionary<string, string>? _relationships;
     private (string Major, string Minor)? _theme;
     private string _part = "";                                   // prefix for relationship ids of the part being parsed
     private readonly Dictionary<string, Dictionary<string, string>> _partRelationships = new(StringComparer.Ordinal);
@@ -453,12 +452,17 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
 
     private void ParseRun(XElement run, RunProps baseRun, List<Inline> output)
     {
-        var props = baseRun.Clone();
         var rPr = run.Element(W + "rPr");
-        if ((string?)rPr?.Element(W + "rStyle")?.Attribute(W + "val") is { } charStyle)
-            foreach (var def in Chain(charStyle)) ApplyRun(props, def.RPr);
-        ApplyRun(props, rPr);
         if (rPr?.Element(W + "vanish") is { } vanish && Toggle(vanish)) return;
+        RunProps props;
+        if (rPr == null) props = baseRun;
+        else
+        {
+            props = baseRun.Clone();
+            if ((string?)rPr.Element(W + "rStyle")?.Attribute(W + "val") is { } charStyle)
+                foreach (var def in Chain(charStyle)) ApplyRun(props, def.RPr);
+            ApplyRun(props, rPr);
+        }
 
         foreach (var e in run.Elements())
         {
@@ -658,15 +662,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
             var partEntry = _zip!.GetEntry(name);
             return partEntry == null ? null : Guard.Image(Guard.ReadAll(partEntry));
         }
-        if (_relationships == null)
-        {
-            _relationships = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (ReadText("word/_rels/document.xml.rels") is { } xml)
-                foreach (var rel in Guard.ParseXml(xml).Root!.Elements(Rel + "Relationship"))
-                    if ((string?)rel.Attribute("Id") is { } id && (string?)rel.Attribute("Target") is { } target)
-                        _relationships[id] = target;
-        }
-        if (!_relationships.TryGetValue(relationshipId, out var path)) return null;
+        if (!Relationships("document.xml").TryGetValue(relationshipId, out var path)) return null;
         var partName = path.StartsWith('/') ? path.TrimStart('/') : "word/" + path;
         if (_flatBinary != null) return _flatBinary.TryGetValue(partName, out var bytes) ? Guard.Image(bytes) : null;
         var entry = _zip!.GetEntry(partName);
