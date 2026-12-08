@@ -26,19 +26,19 @@ internal static class Jpeg2000Decoder
         {
             if (at + 8 > end && end < data.Length) end = data.Length;    // past the header super-box: back to the top level
             if (at + 8 > end || ++boxes > 4096) break;
-            long length = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(at));
+            ulong length = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(at));
             var type = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(at + 4));
-            var header = 8;
+            ulong header = 8;
             if (length == 1)
             {
                 if (at + 16 > end) break;
-                length = (long)BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(at + 8));
+                length = BinaryPrimitives.ReadUInt64BigEndian(data.AsSpan(at + 8));
                 header = 16;
             }
-            else if (length == 0) length = end - at;
-            if (at + length > end && type == 0x6A703263) length = end - at;   // a cut codestream: decoded as far as it goes
-            if (length < header || at + length > end) throw new InvalidDocumentException("A JP2 box runs past the end of the file.");
-            var content = (Start: at + header, End: (int)(at + length));
+            else if (length == 0) length = (ulong)(end - at);
+            if (length > (ulong)(end - at) && type == 0x6A703263) length = (ulong)(end - at);   // a cut codestream: decoded as far as it goes
+            if (length < header || length > (ulong)(end - at)) throw new InvalidDocumentException("A JP2 box runs past the end of the file.");
+            var content = (Start: at + (int)header, End: at + (int)length);
             switch (type)
             {
                 case 0x6A703268:                                             // jp2h: a super-box, read its boxes in place

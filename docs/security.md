@@ -48,6 +48,10 @@ running.
 |---|---|---|---|
 | Pixels decoded or produced | 16384 x 16384 | Image files and video frames: rejected. Document pages, PDF pages and the full-size image: scaled down to fit | `ResourceLimits.MaxPixels` |
 | Input read into memory | 1 GiB (at most 2 GiB) | Every input except a seekable video stream, which is read in place | `ResourceLimits.MaxInputBytes` |
+| Time per call | 60 seconds | Every call. Exceeding it throws `TimeoutException` | `ResourceLimits.Timeout` (`null` for none) |
+| PDF page work | 2,000,000 operators per page, nested content counted each time it runs, painting the whole page counted as 1,000 | Every PDF page PDFium loads, measured before PDFium is given the file: form XObjects, tiling patterns, soft masks, Type 3 glyphs and annotation appearances. PDFium expands these without a work limit and cannot be interrupted while it does | No |
+| PDF tiling patterns | 50 million cells over the page | Patterns PDFium would repeat in a loop that cannot be interrupted | No |
+| SVG layers | 4,096 megapixels of layers in all, 512 megapixels alive at once | Groups with an opacity, a mask, a clip path, a filter or a blend mode, and filter primitives, each drawn by librsvg into a surface of its own; also blurs above 500 px and filter regions above 9 times the picture | No |
 | One decompressed part | 256 MB | ZIP entries (DOCX, XLSX, PPTX, ODF, EPUB, XPS, ...), OLE streams, deflate and LZX sections. Both the declared size and the bytes that actually come out are checked | No |
 | XML nesting | 256 levels | Every XML part | No |
 | Recursion in readers and layout | While enough stack remains | Every recursive function checks the remaining stack before going deeper | No |

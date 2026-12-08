@@ -352,8 +352,9 @@ internal sealed class TileDecoder
             long bx0 = x0 >> band.BlockWidth, by0 = y0 >> band.BlockHeight;
             part.Across = (int)(Geometry.CeilDiv(x1, 1L << band.BlockWidth) - bx0);
             part.Down = (int)(Geometry.CeilDiv(y1, 1L << band.BlockHeight) - by0);
-            _budget.Blocks += part.Across * part.Down;
-            if (_budget.Blocks > MaxBlocks) throw new ResourceLimitExceededException("The JPEG 2000 image declares too many code-blocks.");
+            long blocks = (long)part.Across * part.Down;
+            if (blocks > MaxBlocks - _budget.Blocks) throw new ResourceLimitExceededException("The JPEG 2000 image declares too many code-blocks.");
+            _budget.Blocks += (int)blocks;
             part.Blocks = new Block[part.Across * part.Down];
             for (var j = 0; j < part.Down; j++)
                 for (var i = 0; i < part.Across; i++)
@@ -501,7 +502,7 @@ internal sealed class TileDecoder
             {
                 var m = magnitude[y * width + x];
                 if (m == 0) continue;
-                if (roi > 0 && m >> 1 >= 1 << roi) m >>= roi;        // inside the region of interest: scaled up by the encoder
+                if (roi > 0 && roi < 30 && m >> 1 >= 1 << roi) m >>= roi;        // inside the region of interest: scaled up by the encoder
                 var value = reversible ? m >> 1 : m * 0.5f * delta;
                 coefficients[row + x] = tier1.IsNegative(x, y) ? -value : value;
             }

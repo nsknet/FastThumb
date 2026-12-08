@@ -53,7 +53,7 @@ internal static class LegacyTextReaders
                 at += 4;
                 int tag = (int)(record & 0x3FF), size = (int)(record >> 20);
                 if (size == 0xFFF) { if (at + 4 > stream.Length) break; size = BinaryPrimitives.ReadInt32LittleEndian(stream.AsSpan(at)); at += 4; }
-                if (size < 0 || at + size > stream.Length) break;
+                if (size < 0 || (long)at + size > stream.Length) break;
                 if (tag == 67)
                 {
                     var text = new StringBuilder();
@@ -147,7 +147,6 @@ internal static class LegacyTextReaders
             if (current.Length > best.Length) best = current.ToString();
         }
         // 8-bit candidate
-        var bytes = new StringBuilder();
         var latin = Encoding.GetEncoding(1252);
         var start = 0;
         for (var i = 0; i <= stream.Length; i++)

@@ -38,6 +38,13 @@ internal sealed class PageScene(float width, float height)
 
     public void InsertImage(int index, SKImage image, SKRect target) => _ops.Insert(Math.Clamp(index, 0, _ops.Count), new ImageOp(image, target));
 
+    /// <summary>Takes back <paramref name="count"/> ops from <paramref name="index"/> on (underlays of a pass that is being redone).</summary>
+    public void RemoveRange(int index, int count)
+    {
+        index = Math.Clamp(index, 0, _ops.Count);
+        _ops.RemoveRange(index, Math.Clamp(count, 0, _ops.Count - index));
+    }
+
     /// <summary>Drops everything drawn after <paramref name="count"/> ops (a table row being moved to the next page).</summary>
     public void Truncate(int count) { if (count < _ops.Count) _ops.RemoveRange(Math.Max(0, count), _ops.Count - Math.Max(0, count)); }
 

@@ -293,13 +293,14 @@ internal static class PsdDecoder
             var id = BinaryPrimitives.ReadUInt16BigEndian(d[(at + 4)..]);
             var name = d[at + 6];
             at += 6 + ((name + 2) & ~1);                       // the Pascal name with its length byte, padded to even
+            if (at + 4 > end) break;
             var size = Length32(d, ref at);
             if ((long)at + size > end) break;
             if (id is 1036 or 1033 && size > 28)
             {
                 var jpeg = d.Slice(at + 28, size - 28).ToArray();
                 var image = ManagedImages.Embedded(jpeg, request);
-                if (id == 1036) return image;
+                if (id == 1036 || image.Bands < 3) return image;
                 using (image)
                 {
                     using var r = image[2];
@@ -308,7 +309,9 @@ internal static class PsdDecoder
                     return r.Bandjoin(g, b);
                 }
             }
-            at = Skip(d, at, (size + 1) & ~1);
+            var padded = (size + 1) & ~1;
+            if ((long)at + padded > end) break;
+            at += padded;
         }
         return null;
     }

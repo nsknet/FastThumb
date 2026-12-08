@@ -41,9 +41,10 @@ internal static class HtmlReader
                       ?? throw new InvalidDataException("EPUB package document not found");
         var opf = Guard.ParseXml(FormatDetector.Decode(Bytes(opfPath) ?? throw new InvalidDataException("EPUB package document missing"), null)).Root!;
         var folder = opfPath.Contains('/') ? opfPath[..(opfPath.LastIndexOf('/') + 1)] : "";
-        var manifest = opf.Descendants().Where(e => e.Name.LocalName == "item")
-            .Where(e => e.Attribute("id") != null && e.Attribute("href") != null)
-            .ToDictionary(e => (string)e.Attribute("id")!, e => (string)e.Attribute("href")!);
+        var manifest = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in opf.Descendants().Where(e => e.Name.LocalName == "item"))
+            if ((string?)item.Attribute("id") is { } itemId && (string?)item.Attribute("href") is { } itemHref)
+                manifest.TryAdd(itemId, itemHref);
 
         var blocks = new List<Block>();
         var included = new HashSet<string>(StringComparer.Ordinal);   // a spine may name one chapter any number of times: read once
@@ -55,17 +56,37 @@ internal static class HtmlReader
         return new StaticSource(PageSetup.Default, blocks);
     }
 
+    /// <summary>The value of a part's Content-Type header (first line only), or null.</summary>
+    private static string? ContentType(string headers)
+    {
+        foreach (var line in headers.Split('\n'))
+            if (line.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase)) return line["Content-Type:".Length..].Trim();
+        return null;
+    }
+
     public static IPageSource ReadMhtml(byte[] data)
     {
         var text = Encoding.Latin1.GetString(data); // byte-transparent: parts are re-encoded from it below
-        var marker = text.IndexOf("boundary=", StringComparison.OrdinalIgnoreCase);
-        string[] parts;
+        var headEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+        if (headEnd < 0) headEnd = text.IndexOf("\n\n", StringComparison.Ordinal);
+        var outerHeaders = headEnd >= 0 ? text[..headEnd] : text;
+        var marker = outerHeaders.IndexOf("boundary=", StringComparison.OrdinalIgnoreCase);
+        IEnumerable<string> parts;
         if (marker < 0) parts = [text]; // single-part message: the headers are followed directly by the HTML body
         else
         {
-            var rest = text[(marker + 9)..];
-            var boundary = rest.StartsWith('"') ? rest[1..rest.IndexOf('"', 1)] : new string(rest.TakeWhile(c => c is not ('\r' or '\n' or ';' or ' ')).ToArray());
-            parts = text.Split("--" + boundary);
+            var rest = outerHeaders[(marker + 9)..];
+            string boundary;
+            if (rest.StartsWith('"'))
+            {
+                var closeQuote = rest.IndexOf('"', 1);
+                if (closeQuote < 0) throw new InvalidDataException("MHTML boundary quote is not closed");
+                boundary = rest[1..closeQuote];
+            }
+            else boundary = new string(rest.TakeWhile(c => c is not ('\r' or '\n' or ';' or ' ')).ToArray());
+            if (boundary.Length == 0) throw new InvalidDataException("MHTML boundary is empty");
+            // parts[0] is the outer header block + preamble (which often contains type="text/html" on multipart/related)
+            parts = text.Split("--" + boundary).Skip(1);
         }
 
         foreach (var part in parts)
@@ -75,6 +96,7 @@ internal static class HtmlReader
             if (split < 0) { split = part.IndexOf("\n\n", StringComparison.Ordinal); gap = 2; }
             if (split < 0) continue;
             var headers = part[..split];
+            if (ContentType(headers)?.StartsWith("multipart/", StringComparison.OrdinalIgnoreCase) == true) continue;
             if (!headers.Contains("text/html", StringComparison.OrdinalIgnoreCase)) continue;
             var body = part[(split + gap)..];
 
@@ -168,6 +190,7 @@ internal static class HtmlReader
                 var name = tag[..nameEnd].ToLowerInvariant();
                 if (SkippedTags.Contains(name))
                 {
+                    if (tag.EndsWith('/')) continue;
                     var end = html.IndexOf("</" + name, at, StringComparison.OrdinalIgnoreCase);
                     if (end < 0) break;
                     var endClose = html.IndexOf('>', end);
@@ -227,7 +250,11 @@ internal static class HtmlReader
             {
                 case "p": ClosePending("p", stopAt: ["td", "th", "table", "li", "div", "body"]); break;
                 case "li": ClosePending("li", stopAt: ["ul", "ol"]); break;
-                case "tr": ClosePending("tr", stopAt: ["table"]); break;
+                case "tr":
+                    ClosePending("td", stopAt: ["table"]);
+                    ClosePending("th", stopAt: ["table"]);
+                    ClosePending("tr", stopAt: ["table"]);
+                    break;
                 case "td" or "th": ClosePending("td", stopAt: ["tr", "table"]); ClosePending("th", stopAt: ["tr", "table"]); break;
             }
             if (BlockTags.Contains(name)) EndParagraph();
@@ -283,6 +310,7 @@ internal static class HtmlReader
                     break;
                 case "td" or "th" when _tables.Count > 0:
                     var table = _tables.Peek();
+                    if (table.Cell != null) { _targets.Pop(); (table.Row ??= new Row()).Cells.Add(table.Cell); table.Cell = null; }
                     table.Row ??= new Row();
                     table.Cell = new Cell { Span = attributes.TryGetValue("colspan", out var span) && int.TryParse(span, out var count) ? Math.Clamp(count, 1, 64) : 1 };
                     if (HasBorderStyle(attributes.GetValueOrDefault("style")))

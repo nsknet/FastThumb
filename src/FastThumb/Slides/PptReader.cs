@@ -388,6 +388,8 @@ internal static class PptReader
 
     // ---- text -----------------------------------------------------------------------------------
 
+    private static readonly bool Debug = Environment.GetEnvironmentVariable("THUMB_PPT_DEBUG") != null;
+
     private static List<Block> BuildText(Reader reader, TextItem item)
     {
         // defaults for this text type from the master (centre title falls back to title, the body variants to body)
@@ -406,7 +408,7 @@ internal static class PptReader
             bulleted = type is 1 or 7 or 8;
         }
 
-        if (Environment.GetEnvironmentVariable("THUMB_PPT_DEBUG") != null)
+        if (Debug)
             Console.WriteLine($"TEXT type={item.Type} base={baseRun.Font}/{baseRun.Size}/{baseRun.Color} fonts=[{string.Join(",", reader.Fonts)}] masters=[{string.Join(",", reader.MasterStyles.Select(m => $"{m.Key}:{m.Value.Run.Font}/{m.Value.Run.Size}"))}] \"{(item.Text.Length > 24 ? item.Text[..24] : item.Text).Replace('\r', '|')}\" styles={(item.Styles == null ? "-" : Convert.ToHexString(item.Styles.AsSpan(0, Math.Min(item.Styles.Length, 48))))}");
         var text = item.Text;
         var length = text.Length + 1;

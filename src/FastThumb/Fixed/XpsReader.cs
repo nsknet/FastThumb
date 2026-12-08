@@ -19,6 +19,8 @@ internal static class XpsReader
     private const int MaxPages = 500;
     private const int MaxCluster = 64;
     private static readonly XNamespace Xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+    private static readonly XNamespace XpsKey = "http://schemas.microsoft.com/xps/2005/06/resourcedictionary-key";
+    private static readonly XNamespace OxpsKey = "http://schemas.openxps.org/oxps/v1.0/resourcedictionary-key";
 
     public static PagedDocument Read(byte[] data, int? maxPages = null)
     {
@@ -27,7 +29,8 @@ internal static class XpsReader
         try
         {
             // a page listed again is drawn once: each listing would parse the part again
-            foreach (var path in package.PagePaths().Distinct(StringComparer.OrdinalIgnoreCase).Take(Math.Min(MaxPages, maxPages ?? int.MaxValue)))
+            var limit = Math.Min(MaxPages, maxPages ?? int.MaxValue);
+            foreach (var path in package.PagePaths(limit))
             {
                 Guard.Check();
                 if (package.Xml(path) is { } page) package.Document.Pages.Add(new PageReader(package, path).Render(page));
@@ -64,33 +67,48 @@ internal static class XpsReader
             var hash = reference.IndexOf('#');
             if (hash >= 0) reference = reference[..hash];
             reference = Uri.UnescapeDataString(reference);
-            if (reference.StartsWith('/')) return reference.TrimStart('/');
-            var segments = from.Split('/');
-            var parts = new List<string>(segments.Take(segments.Length - 1));
+            var parts = new List<string>();
+            if (!reference.StartsWith('/'))
+            {
+                var segments = from.Split('/');
+                for (var i = 0; i < segments.Length - 1; i++) parts.Add(segments[i]);
+            }
+            else reference = reference.TrimStart('/');
             foreach (var piece in reference.Split('/'))
             {
                 if (piece == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); }
-                else if (piece != ".") parts.Add(piece);
+                else if (piece != "." && piece.Length > 0) parts.Add(piece);
             }
             return string.Join('/', parts);
         }
 
         /// <summary>Pages in reading order: package relationship → document sequence → documents → pages.</summary>
-        public List<string> PagePaths()
+        public List<string> PagePaths(int limit)
         {
             var pages = new List<string>();
+            var seenPages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenDocs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var sequence = Xml("_rels/.rels")?.Elements().FirstOrDefault(r => ((string?)r.Attribute("Type") ?? "").EndsWith("/fixedrepresentation", StringComparison.OrdinalIgnoreCase)) is { } start
                 ? Resolve("", (string?)start.Attribute("Target") ?? "") : _entries.Keys.FirstOrDefault(k => k.EndsWith(".fdseq", StringComparison.OrdinalIgnoreCase));
             foreach (var reference in sequence != null ? Xml(sequence)?.Elements().Where(e => e.Name.LocalName == "DocumentReference") ?? [] : [])
             {
+                Guard.Check();
                 var document = Resolve(sequence!, (string?)reference.Attribute("Source") ?? "");
+                if (!seenDocs.Add(document)) continue;
                 foreach (var content in Xml(document)?.Elements().Where(e => e.Name.LocalName == "PageContent") ?? [])
-                    pages.Add(Resolve(document, (string?)content.Attribute("Source") ?? ""));
+                {
+                    var pagePath = Resolve(document, (string?)content.Attribute("Source") ?? "");
+                    if (seenPages.Add(pagePath))
+                    {
+                        pages.Add(pagePath);
+                        if (pages.Count >= limit) return pages;
+                    }
+                }
             }
             // a package whose sequence cannot be followed still has its page parts
             if (pages.Count == 0)
                 pages.AddRange(_entries.Keys.Where(k => k.EndsWith(".fpage", StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(k => k.Length).ThenBy(k => k, StringComparer.OrdinalIgnoreCase));
+                    .OrderBy(k => k.Length).ThenBy(k => k, StringComparer.OrdinalIgnoreCase).Take(limit));
             return pages;
         }
 
@@ -166,7 +184,8 @@ internal static class XpsReader
             Guard.Deeper();
             foreach (var element in root.Descendants())
             {
-                if ((string?)element.Attribute(Xaml + "Key") is { } key) _resources.TryAdd(key, element);
+                var key = (string?)element.Attribute(Xaml + "Key") ?? (string?)element.Attribute(XpsKey + "Key") ?? (string?)element.Attribute(OxpsKey + "Key");
+                if (key != null) _resources.TryAdd(key, element);
                 if (element.Name.LocalName == "ResourceDictionary" && (string?)element.Attribute("Source") is { } source)
                 {
                     // a part is read once per page (a dictionary may name itself or the page): its keys are already in
@@ -257,20 +276,37 @@ internal static class XpsReader
             }
         }
 
+        private static (string Data, bool? NonZero) StripFillRule(string text)
+        {
+            // "F0 M…", "F1M…" and "F 1 M…" are all valid: F, optional white space, then the digit (no path command starts with F)
+            text = text.TrimStart();
+            if (text.Length == 0 || text[0] != 'F') return (text, null);
+            var at = 1;
+            while (at < text.Length && char.IsWhiteSpace(text[at])) at++;
+            if (at < text.Length && text[at] is '0' or '1') return (text[(at + 1)..].TrimStart(), text[at] == '1');
+            return (text, null);
+        }
+
         private SKPath? Geometry(object? data)
         {
             if (data is string text)
             {
                 // abbreviated syntax = SVG path syntax with an optional fill-rule prefix (F0 even-odd, F1 non-zero)
-                text = text.TrimStart();
-                var nonZero = false;
-                if (text.StartsWith('F') && text.Length > 1) { nonZero = text.TrimStart('F', ' ').StartsWith('1'); text = text.TrimStart('F', ' ')[1..]; }
-                var parsed = SKPath.ParseSvgPathData(text);
-                if (parsed != null) parsed.FillType = nonZero ? SKPathFillType.Winding : SKPathFillType.EvenOdd;
+                var (pathData, nonZero) = StripFillRule(text);
+                var parsed = SKPath.ParseSvgPathData(pathData);
+                if (parsed != null) parsed.FillType = nonZero == true ? SKPathFillType.Winding : SKPathFillType.EvenOdd;
                 return parsed;
             }
             if (data is not XElement geometry) return null;
-            var path = (string?)geometry.Attribute("Figures") is { } figures ? SKPath.ParseSvgPathData(figures) ?? new SKPath() : new SKPath();
+            bool? figureNonZero = null;
+            SKPath path;
+            if ((string?)geometry.Attribute("Figures") is { } figures)
+            {
+                var (pathData, nonZero) = StripFillRule(figures);
+                figureNonZero = nonZero;
+                path = SKPath.ParseSvgPathData(pathData) ?? new SKPath();
+            }
+            else path = new SKPath();
             foreach (var figure in geometry.Elements().Where(e => e.Name.LocalName == "PathFigure"))
             {
                 var start = Numbers((string?)figure.Attribute("StartPoint") ?? "");
@@ -288,7 +324,9 @@ internal static class XpsReader
                 }
                 if ((string?)figure.Attribute("IsClosed") == "true") path.Close();
             }
-            path.FillType = (string?)geometry.Attribute("FillRule") == "NonZero" ? SKPathFillType.Winding : SKPathFillType.EvenOdd;
+            var fillRule = (string?)geometry.Attribute("FillRule");
+            path.FillType = fillRule != null ? (fillRule == "NonZero" ? SKPathFillType.Winding : SKPathFillType.EvenOdd)
+                : (figureNonZero == true ? SKPathFillType.Winding : SKPathFillType.EvenOdd);
             path.Transform(Matrix(geometry, "Transform"));
             return path;
         }
@@ -314,7 +352,8 @@ internal static class XpsReader
             if (fill == null && stroke == null) return;
             var path = package.Document.Own(new SKPath(local));
             path.Transform(matrix);
-            _scene.Path(path, fill, stroke, Number(element, "StrokeThickness", 1) * ScaleOf(matrix));
+            var strokeWidth = Number(element, "StrokeThickness", 1) * ScaleOf(matrix);
+            _scene.Path(path, fill, stroke, strokeWidth > 0 && double.IsFinite(strokeWidth) ? strokeWidth : 0);
         }
 
         private void DrawGlyphs(XElement element, SKMatrix matrix, float opacity)
@@ -345,6 +384,7 @@ internal static class XpsReader
             var maxGlyphs = (long)specs.Length + text.Length;
             while ((spec < specs.Length || character < text.Length) && glyphs.Count < maxGlyphs)
             {
+                if ((glyphs.Count & 255) == 0) Guard.Check();
                 var entry = spec < specs.Length ? specs[spec] : "";
                 spec++;
                 int clusterCharacters = 1, clusterGlyphs = 1;
@@ -387,7 +427,7 @@ internal static class XpsReader
             var pen = origin.X;
             for (var i = 0; i < glyphs.Count; i++)
             {
-                var advance = explicitAdvance[i] ?? natural[i] / scale;
+                var advance = explicitAdvance[i] ?? (scale > 0 && double.IsFinite(scale) ? natural[i] / scale : 0);
                 if (rightToLeft) pen -= advance;
                 positions[i] = matrix.MapPoint(new SKPoint(pen + offsets[i].X, origin.Y + offsets[i].Y));
                 if (!rightToLeft) pen += advance;

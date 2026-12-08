@@ -408,7 +408,7 @@ internal static partial class MarkdownReader
     private const string SetextPattern = @"^(=+|-+)[ ]*$";
     private const string ThematicBreakPattern = @"^(?:(?:\*[ ]*){3,}|(?:-[ ]*){3,}|(?:_[ ]*){3,})$";
     private const string FencePattern = @"^(`{3,}(?=[^`]*$)|~{3,})";
-    private const string ListMarkerPattern = @"^([-+*]|\d{1,9}[.)])(?:( +)|$)";
+    private const string ListMarkerPattern = @"^([-+*]|[0-9]{1,9}[.)])(?:( +)|$)";
     private const string TaskBoxPattern = @"^\[([ xX])\](?:[ ]+|$)";
     private const string DelimiterRowPattern = @"^\|?[ ]*:?-+:?[ ]*(?:\|[ ]*:?-+:?[ ]*)*\|?[ ]*$";
     private const string HtmlBlockPattern = @"^<(!--|/?[a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>]|$)";
@@ -626,7 +626,11 @@ internal static partial class MarkdownReader
                             if (bare.Success && bare.Index == i)
                             {
                                 var url = bare.Value.TrimEnd('?', '!', '.', ',', ':', '*', '_', '~', '\'', '"');
-                                while (url.EndsWith(')') && url.Count(ch => ch == ')') > url.Count(ch => ch == '(')) url = url[..^1];
+                                int openParens = 0, closeParens = 0;
+                                foreach (var ch in url) { if (ch == '(') openParens++; else if (ch == ')') closeParens++; }
+                                var endLen = url.Length;
+                                while (endLen > 0 && url[endLen - 1] == ')' && closeParens > openParens) { endLen--; closeParens--; }
+                                if (endLen != url.Length) url = url[..endLen];
                                 Add(new Token { Text = url, Style = style | Style.Link });
                                 i += url.Length;
                                 continue;

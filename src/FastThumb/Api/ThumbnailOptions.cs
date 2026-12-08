@@ -94,6 +94,14 @@ public sealed record ResourceLimits
     /// at most 2 GiB.
     /// </summary>
     public long MaxInputBytes { get; init; } = 1L << 30;
+
+    /// <summary>
+    /// Upper bound for one call (a thumbnail set or an inspection), or null for none. A file built to keep a reader or a
+    /// renderer busy fails with a <see cref="TimeoutException"/> instead of holding a thread for ever. The time is checked
+    /// where a cancellation is: between the steps of a reader, the pages of a layout, the passes of the PDF renderer.
+    /// Default 60 s. Must be positive. A video has its own, <see cref="VideoOptions.Timeout"/>.
+    /// </summary>
+    public TimeSpan? Timeout { get; init; } = TimeSpan.FromSeconds(60);
 }
 
 /// <summary>
@@ -204,6 +212,8 @@ public sealed record ThumbnailOptions
             throw new ArgumentException("Video timeout must be positive (at most about 24 days).", nameof(Video));
         if (Limits.MaxPixels < 1) throw new ArgumentException("MaxPixels must be positive.", nameof(Limits));
         if (Limits.MaxInputBytes is < 1 or > int.MaxValue) throw new ArgumentException("MaxInputBytes must be between 1 byte and 2 GiB.", nameof(Limits));
+        if (Limits.Timeout is { } timeout && (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue))
+            throw new ArgumentException("Timeout must be positive (at most about 24 days), or null for none.", nameof(Limits));
     }
 }
 

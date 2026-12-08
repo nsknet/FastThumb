@@ -90,7 +90,7 @@ internal sealed class DocReader : IPageSource
     private ReadOnlySpan<byte> Lcb(int index)
     {
         int fc = I32(_main, 154 + index * 8), length = I32(_main, 158 + index * 8);
-        return fc >= 0 && length > 0 && fc + length <= _table.Length ? _table.AsSpan(fc, length) : default;
+        return fc >= 0 && length > 0 && (long)fc + length <= _table.Length ? _table.AsSpan(fc, length) : default;
     }
 
     /// <summary>Walks a grpprl. Operand sizes come from the top three bits of the opcode.</summary>
@@ -140,7 +140,7 @@ internal sealed class DocReader : IPageSource
         {
             var length = sttb[at] + 1;
             if (at + length > sttb.Length) break;
-            var name = sttb.Slice(at + 40, Math.Max(0, length - 40));
+            var name = length > 40 ? sttb.Slice(at + 40, length - 40) : default;
             var chars = new StringBuilder();
             for (var j = 0; j + 1 < name.Length; j += 2)
             {
@@ -174,7 +174,7 @@ internal sealed class DocReader : IPageSource
             if (at + size > stsh.Length) break;
             var std = stsh.Slice(at, size);
             at += size;
-            if (std.Length < baseSize + 2) continue;
+            if (std.Length < 6 || std.Length < baseSize + 2) continue;
 
             var word1 = BinaryPrimitives.ReadUInt16LittleEndian(std[2..]);
             var kind = word1 & 0xF;
@@ -251,9 +251,10 @@ internal sealed class DocReader : IPageSource
     private void ReadPieces(ReadOnlySpan<byte> clx)
     {
         var at = 0;
-        while (at < clx.Length && clx[at] == 1) at += 3 + BinaryPrimitives.ReadUInt16LittleEndian(clx[(at + 1)..]); // skip Prc entries
+        while (at + 3 <= clx.Length && clx[at] == 1) at += 3 + BinaryPrimitives.ReadUInt16LittleEndian(clx[(at + 1)..]); // skip Prc entries
         if (at + 5 > clx.Length || clx[at] != 2) throw new InvalidDataException("Piece table not found");
         var length = BinaryPrimitives.ReadInt32LittleEndian(clx[(at + 1)..]);
+        if (length < 4) throw new InvalidDataException("Piece table is truncated");
         var plc = clx.Slice(at + 5, Math.Min(length, clx.Length - at - 5));
         var count = (plc.Length - 4) / 12;
         for (var i = 0; i < count; i++)
@@ -272,25 +273,33 @@ internal sealed class DocReader : IPageSource
         var count = (plcfBte.Length - 4) / 8;
         for (var i = 0; i < count; i++)
         {
-            var page = (int)(BinaryPrimitives.ReadUInt32LittleEndian(plcfBte[((count + 1) * 4 + i * 4)..]) & 0x3FFFFF) * 512;
-            if (page <= 0 || page + 512 > _main.Length) continue;
+            long pageLong = (long)(BinaryPrimitives.ReadUInt32LittleEndian(plcfBte[((count + 1) * 4 + i * 4)..]) & 0x3FFFFF) * 512;
+            if (pageLong <= 0 || pageLong + 512 > _main.Length) continue;
+            var page = (int)pageLong;
             var runs = _main[page + 511];
+            var maxRuns = character ? (511 - 4) / 5 : (511 - 4) / 17;
+            if (runs > maxRuns) runs = (byte)maxRuns;
             for (var r = 0; r < runs; r++)
             {
                 uint start = U32(_main, page + r * 4), end = U32(_main, page + (r + 1) * 4);
                 if (character)
                 {
                     var offset = _main[page + (runs + 1) * 4 + r] * 2;
-                    if (offset == 0) { _chpx.Add((start, end, 0, 0)); continue; }
+                    if (offset == 0 || offset >= 512) { _chpx.Add((start, end, 0, 0)); continue; }
                     var size = _main[page + offset];
                     if (offset + 1 + size <= 512) _chpx.Add((start, end, page + offset + 1, size));
                 }
                 else
                 {
                     var offset = _main[page + (runs + 1) * 4 + r * 13] * 2;
-                    if (offset == 0) { _papx.Add((start, end, 0, 0, 0)); continue; }
+                    if (offset == 0 || offset >= 512) { _papx.Add((start, end, 0, 0, 0)); continue; }
                     int size = _main[page + offset], data = page + offset + 1;
-                    if (size == 0) { size = _main[page + offset + 1] * 2; data++; }
+                    if (size == 0)
+                    {
+                        if (offset + 1 >= 512) { _papx.Add((start, end, 0, 0, 0)); continue; }
+                        size = _main[page + offset + 1] * 2;
+                        data++;
+                    }
                     else size = size * 2 - 1;
                     if (size < 2 || data - page + size > 512) { _papx.Add((start, end, 0, 0, 0)); continue; }
                     _papx.Add((start, end, U16(_main, data), data + 2, size - 2));

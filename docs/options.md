@@ -213,6 +213,7 @@ Notes:
 |---|---|---|---|---|
 | `MaxPixels` | `long` | 16384 x 16384 (268,435,456) | at least 1 | Largest picture, in pixels, that is decoded or produced: an image file, a video frame, a rendered page, the full-size image. |
 | `MaxInputBytes` | `long` | 1 GiB | 1 byte to 2 GiB (`int.MaxValue`) | Largest input read into memory. |
+| `Timeout` | `TimeSpan?` | 60 s | positive, or `null` for none | Upper bound for one call (`Generate*` or `Inspect*`). |
 
 - An **image file** or **video frame** above `MaxPixels` fails with `ResourceLimitExceededException`. The pixel count
   is checked from the header, before decoding: a few hundred bytes can declare a 60000 x 60000 image.
@@ -220,6 +221,10 @@ Notes:
 - `MaxInputBytes` applies to every input except a seekable video stream, which is read in place and never buffered.
   An input above it fails with `ResourceLimitExceededException`, checked while reading (a non-seekable stream is not
   read past the limit).
+- A call that runs longer than `Timeout` fails with `TimeoutException`. The time is checked wherever a cancellation
+  is: between the steps of a reader, the pages of a layout and the passes of the PDF renderer. Work that a native
+  library cannot interrupt is bounded before it starts instead (see [security.md](security.md#limits)). A video also
+  has its own limit, `VideoOptions.Timeout`. The caller's `CancellationToken` still reports `OperationCanceledException`.
 
 Other limits are fixed and cannot be configured; see [security.md](security.md#limits).
 

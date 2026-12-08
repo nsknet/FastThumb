@@ -89,6 +89,7 @@ internal static class PptxReader
         public Part? Parent;                                   // slide → layout → master
         public Theme Theme = new();
         public Dictionary<string, string> ColorMap = new(StringComparer.Ordinal);
+        public List<(XElement Shape, XElement Ph)>? Placeholders;
     }
 
     private sealed class Context
@@ -133,7 +134,11 @@ internal static class PptxReader
         context.Parts[path] = part;
 
         if (parentType != null && context.Package.Related(path, parentType) is { } parent)
-            part.Parent = LoadPart(context, parent, parentType == "/slideLayout" ? "/slideMaster" : null);
+        {
+            var resolved = LoadPart(context, parent, parentType == "/slideLayout" ? "/slideMaster" : null);
+            // guard against cyclic slide/layout/master relationships that would loop forever in BuildSlide
+            if (resolved != null && !CreatesCycle(part, resolved)) part.Parent = resolved;
+        }
 
         if (part.Parent != null) { part.Theme = part.Parent.Theme; part.ColorMap = part.Parent.ColorMap; }
         else
@@ -153,6 +158,14 @@ internal static class PptxReader
             foreach (var attribute in root.Element(P + "clrMap")?.Attributes() ?? []) part.ColorMap[attribute.Name.LocalName] = attribute.Value;
         }
         return part;
+    }
+
+    private static bool CreatesCycle(Part child, Part candidateParent)
+    {
+        var steps = 0;
+        for (var p = candidateParent; p != null && steps < 8; p = p.Parent, steps++)
+            if (ReferenceEquals(p, child)) return true;
+        return steps >= 8;
     }
 
     // ---- colours, fills, lines ------------------------------------------------------------------
@@ -239,6 +252,10 @@ internal static class PptxReader
         return (((float?)off.Attribute("x") ?? 0) / Emu, ((float?)off.Attribute("y") ?? 0) / Emu, ((float?)ext.Attribute("cx") ?? 0) / Emu, ((float?)ext.Attribute("cy") ?? 0) / Emu);
     }
 
+    private static XElement? PlaceholderOf(XElement element) =>
+        element.Element(P + "nvSpPr")?.Element(P + "nvPr")?.Element(P + "ph")
+        ?? element.Element(P + "nvCxnSpPr")?.Element(P + "nvPr")?.Element(P + "ph");
+
     private static void AddShapes(Context context, Part part, XElement? tree, SlideData data, Transform transform, bool inherited)
     {
         Guard.Deeper();
@@ -247,7 +264,7 @@ internal static class PptxReader
             switch (element.Name.LocalName)
             {
                 case "sp" or "cxnSp":
-                    var placeholder = element.Descendants(P + "ph").FirstOrDefault();
+                    var placeholder = PlaceholderOf(element);
                     if (inherited && placeholder != null) break; // layout/master placeholders are templates, not content
                     AddShape(context, part, element, placeholder, data, transform);
                     break;
@@ -287,16 +304,20 @@ internal static class PptxReader
     /// <summary>The same placeholder one level up (layout, then master): matched by idx, else by type family.</summary>
     private static XElement? FindPlaceholder(Part? part, string? type, string? index)
     {
-        var shapes = part?.Root.Element(P + "cSld")?.Element(P + "spTree")?.Elements(P + "sp").ToList();
-        if (shapes == null) return null;
+        if (part == null) return null;
+        if (part.Placeholders == null)
+        {
+            var list = new List<(XElement Shape, XElement Ph)>();
+            foreach (var shape in part.Root.Element(P + "cSld")?.Element(P + "spTree")?.Elements(P + "sp") ?? [])
+                if (PlaceholderOf(shape) is { } ph) list.Add((shape, ph));
+            part.Placeholders = list;
+        }
         static string Family(string? t) => t switch { "ctrTitle" or "title" => "title", null or "body" or "subTitle" or "obj" => "body", _ => t };
         XElement? byType = null;
-        foreach (var shape in shapes)
+        foreach (var (shape, ph) in part.Placeholders)
         {
-            var ph = shape.Descendants(P + "ph").FirstOrDefault();
-            if (ph == null) continue;
             if (index != null && (string?)ph.Attribute("idx") == index) return shape;
-            if (byType == null && Family((string?)ph.Attribute("type")) == Family(type) && (part!.Parent == null || index == null)) byType = shape;
+            if (byType == null && Family((string?)ph.Attribute("type")) == Family(type) && (part.Parent == null || index == null)) byType = shape;
         }
         return byType;
     }
@@ -311,7 +332,7 @@ internal static class PptxReader
         {
             if (FindPlaceholder(part.Parent, type, index) is { } inLayout) chain.Add((part.Parent!, inLayout));
             var master = part.Parent?.Parent ?? (part.Parent is { Parent: null } ? part.Parent : null);
-            if (master != null && master != part && FindPlaceholder(master, type ?? (string?)chain[^1].Shape.Descendants(P + "ph").FirstOrDefault()?.Attribute("type"), null) is { } inMaster) chain.Add((master, inMaster));
+            if (master != null && master != part && FindPlaceholder(master, type ?? (string?)PlaceholderOf(chain[^1].Shape)?.Attribute("type"), null) is { } inMaster) chain.Add((master, inMaster));
         }
 
         (float X, float Y, float W, float H)? box = null;
