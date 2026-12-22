@@ -78,6 +78,26 @@ jobs:
       # net481 as an arm64 process on Windows on Arm
       # --blame-crash: a test host that dies leaves the names of the tests that were running, and a dump, with the results
       - run: dotnet test FastThumb.slnx -c Release --no-build --logger trx --blame-crash --blame-crash-dump-type mini --results-directory artifacts/test-results
+        env:
+          # rewritten with the generated case about to run: the last one, when the test host dies
+          FASTTHUMB_FUZZ_MARKER: ${{ runner.temp }}/fuzz-case.txt
+
+      - name: Where the test host died (Windows)
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          (Get-CimInstance Win32_Processor).Name
+          if (Test-Path "$env:RUNNER_TEMP/fuzz-case.txt") { "last generated case: $(Get-Content "$env:RUNNER_TEMP/fuzz-case.txt")" }
+          $dumps = Get-ChildItem artifacts/test-results -Recurse -Filter *.dmp
+          if (-not $dumps) { "no crash dump"; exit 0 }
+          $cdb = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/Debuggers/*/cdb.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.Directory.Name -eq $env:PROCESSOR_ARCHITECTURE.Replace('AMD64', 'x64') } | Select-Object -First 1
+          if (-not $cdb) { dotnet tool install --tool-path "$env:RUNNER_TEMP/tools" dotnet-dump }
+          foreach ($dump in $dumps) {
+            "==== $($dump.Name)"
+            if ($cdb) { & $cdb.FullName -z $dump.FullName -y "srv*$env:RUNNER_TEMP/symbols*https://msdl.microsoft.com/download/symbols" -c ".lines; .exr -1; .ecxr; ub @rip L8; u @rip L4; kn 40; q" }
+            else { & "$env:RUNNER_TEMP/tools/dotnet-dump" analyze $dump.FullName -c "registers" -c "clrstack -f" -c "exit" }
+          }
 
       - name: CLI smoke test
         run: dotnet src/FastThumb.Cli/bin/Release/net8.0/FastThumb.Cli.dll info
