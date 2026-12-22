@@ -7,6 +7,7 @@ namespace FastThumb.Tests;
 /// <summary>
 /// The time limit of a call, and the SVG check that stands in for it where the renderer cannot be stopped.
 /// </summary>
+[Collection(Timed.Name)]   // the timer behind a time limit runs on the thread pool, which the other tests can keep busy for seconds
 public class TimeLimitTests
 {
     private static readonly ThumbnailOptions Options = ThumbnailOptions.Default with { Sizes = [200] };

@@ -21,6 +21,14 @@
     <SuppressTfmSupportBuildWarnings Condition="'$(TargetFramework)' == 'net6.0'">true</SuppressTfmSupportBuildWarnings>
   </PropertyGroup>
 
+  <!--
+    Building on Windows on Arm only: without this the net462 build takes libvips' x64 DLLs and hands them on to the
+    projects that reference it, over the arm64 ones of a net481 project. The package is the same either way.
+  -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net462' AND '$(PROCESSOR_ARCHITECTURE)' == 'ARM64'">
+    <PreferNativeArm64>true</PreferNativeArm64>
+  </PropertyGroup>
+
   <!-- .NET Framework: its BCL has no nullable annotations, so these warnings only repeat what the .NET targets check -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net462'">
     <NoWarn>$(NoWarn);CS8600;CS8601;CS8602;CS8603;CS8604;CS8620</NoWarn>

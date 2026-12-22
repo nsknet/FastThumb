@@ -147,7 +147,8 @@ public class ImageCoreSecurityTests
         var png = ms.ToArray();
 
         Assert.Null(FastPngDecoder.TryDecode(png, DecodeRequest.Full(10_000_000)));
-        var err = TestUtil.Within(Limit, () => Generator.Generate(png, "chunks.png"));
+        // libvips reads the file after the fast decoder turns it down: under 2 s here, over 15 s on a slow CI runner
+        var err = TestUtil.Within(TimeSpan.FromSeconds(60), () => Generator.Generate(png, "chunks.png"));
         if (err != null) Assert.IsAssignableFrom<ThumbnailException>(err);
     }
 #endif

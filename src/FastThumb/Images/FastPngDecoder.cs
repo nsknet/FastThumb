@@ -214,6 +214,7 @@ internal static unsafe class FastPngDecoder
 
         var totalWritten = 0;
         Span<byte> spare = stackalloc byte[1];
+        Span<byte> tail = stackalloc byte[InflateTail.Scratch];
         for (var i = 0; i < chunks.Count; i++)
         {
             if ((i & 63) == 0) Guard.Check();
@@ -226,11 +227,9 @@ internal static unsafe class FastPngDecoder
                 int consumed, written;
                 if (totalWritten < expectedLen)
                 {
-                    status = dec.Decompress(
-                        data.AsSpan(off + inPos, len - inPos),
-                        new Span<byte>(dst + totalWritten, Math.Min(262_144, expectedLen - totalWritten)),
-                        out consumed,
-                        out written);
+                    var into = InflateTail.Target(dst, totalWritten, expectedLen, tail, out var viaTail);
+                    status = dec.Decompress(data.AsSpan(off + inPos, len - inPos), into, out consumed, out written);
+                    if (viaTail) into.Slice(0, written).CopyTo(new Span<byte>(dst + totalWritten, written));
                     totalWritten += written;
                 }
                 else
@@ -257,11 +256,14 @@ internal static unsafe class FastPngDecoder
             using var src = new ChunkListStream(data, chunks);
             using var z = new ZLibStream(src, CompressionMode.Decompress, leaveOpen: true);
             var total = 0;
+            Span<byte> tail = stackalloc byte[InflateTail.Scratch];
             while (total < expectedLen)
             {
                 Guard.Check();
-                var n = z.Read(new Span<byte>(dst + total, Math.Min(262_144, expectedLen - total)));
+                var into = InflateTail.Target(dst, total, expectedLen, tail, out var viaTail);
+                var n = z.Read(into);
                 if (n == 0) break;
+                if (viaTail) into.Slice(0, n).CopyTo(new Span<byte>(dst + total, n));
                 total += n;
             }
             if (total != expectedLen) return false;

@@ -909,4 +909,74 @@ public class ImageDecoderHostileInputTests
                             }
                 }
     }
+
+    /// <summary>
+    /// A zlib stream of <paramref name="literals"/> and then one match of <paramref name="length"/> (3 to 10) bytes,
+    /// 10 back: the match an AVX-512 build of zlib-ng loads as 16 bytes. Returns the stream and what it inflates to.
+    /// </summary>
+    private static (byte[] Stream, byte[] Raw) EndingInMatch(byte[] literals, int length)
+    {
+        byte[] raw = [.. literals, .. literals.AsSpan(literals.Length - 10, length).ToArray()];
+        var bits = new List<bool>();
+        void Low(int value, int count) { for (var i = 0; i < count; i++) bits.Add((value >> i & 1) != 0); }
+        void Code(int value, int count) { for (var i = count - 1; i >= 0; i--) bits.Add((value >> i & 1) != 0); }
+        Low(1, 1);                                          // the last block, with the fixed codes
+        Low(1, 2);
+        foreach (var b in literals)
+            if (b < 144) Code(0x30 + b, 8);
+            else Code(0x190 + b - 144, 9);
+        Code(length - 2, 7);                                // length codes 257 to 264 stand for 3 to 10
+        Code(6, 5);                                         // distance 9 to 12, by two more bits
+        Low(1, 2);
+        Code(0, 7);
+        uint a = 1, c = 0;
+        foreach (var b in raw) { a = (a + b) % 65521; c = (c + a) % 65521; }
+        var packed = new byte[(bits.Count + 7) / 8];
+        for (var i = 0; i < bits.Count; i++) if (bits[i]) packed[i / 8] |= (byte)(1 << i % 8);
+        return ([0x78, 0x01, .. packed, (byte)(c >> 8), (byte)c, (byte)(a >> 8), (byte)a], raw);
+    }
+
+    [Fact]
+    public void Inflating_never_reads_past_the_end_of_the_pixels()
+    {
+        // seen on an Intel Xeon with AVX-512 only; elsewhere this checks that the end of the data arrives unharmed
+        var before = NativeBuffers.Guarded;
+        NativeBuffers.Guarded = true;
+        try
+        {
+            for (var size = 10; size <= 400; size += size < 100 ? 1 : 37)
+                for (var length = 3; length <= 10; length++)
+                {
+                    var literals = Enumerable.Range(0, size).Select(i => (byte)(i == 0 ? 0 : i * 37)).ToArray();
+                    var (stream, raw) = EndingInMatch(literals, length);
+
+                    var png = CraftedImages.Png((uint)raw.Length - 1, 1, 0, ("IDAT", stream));
+                    using var fromPng = FastPngDecoder.TryDecode(png, DecodeRequest.Full(1_000_000));
+#if NET6_0_OR_GREATER
+                    Assert.NotNull(fromPng);
+#endif
+                    if (fromPng != null) Assert.Equal(raw.AsSpan(1).ToArray(), fromPng.AsSpan().ToArray());
+
+                    var tiff = CraftedImages.Tiff((uint)raw.Length, 1, 1, 8, 1, 1, [stream]);
+                    using var fromTiff = FastTiffDecoder.TryDecode(tiff, DecodeRequest.Full(1_000_000), parallel: false);
+                    Assert.NotNull(fromTiff);
+                    Assert.Equal(raw, fromTiff!.AsSpan().ToArray());
+                }
+        }
+        finally { NativeBuffers.Guarded = before; }
+    }
+
+    [Fact]
+    public void Zlib_is_never_given_the_last_bytes_of_a_buffer()
+    {
+        foreach (var length in new[] { 1, 15, 16, 17, 64, 262_143, 262_144, 262_160, 262_161, 600_000 })
+            for (var done = 0; done < length;)
+            {
+                var next = InflateTail.Next(done, length, out var viaTail);
+                Assert.True(next > 0);
+                if (viaTail) Assert.True(next + InflateTail.Margin <= InflateTail.Scratch && done + next == length);
+                else Assert.True(done + next + InflateTail.Margin <= length);
+                done += next;
+            }
+    }
 }

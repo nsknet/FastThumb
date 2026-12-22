@@ -104,7 +104,9 @@ public class Jpeg2000Tests(ITestOutputHelper output)
         Assert.Throws<ResourceLimitExceededException>(() => Generator.Generate(huge, "huge.j2k"));
         // with levels to drop, it is decoded small: there is no data, so the picture is flat grey
         var reducible = HeaderOnly(60000, 60000, 8);
-        var full = Generator.Generate(reducible, "huge.j2k").FullSize!;
+        // a picture of hundreds of megapixels is still drawn: a slow CI runner needs more than the default time limit
+        var patient = new ThumbnailGenerator(new ThumbnailOptions { Limits = new ResourceLimits { Timeout = TimeSpan.FromMinutes(5) } });
+        var full = patient.Generate(reducible, "huge.j2k").FullSize!;
         Assert.InRange(full.Width, 1, 16384);
     }
 
