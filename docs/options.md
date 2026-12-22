@@ -214,6 +214,7 @@ Notes:
 | `MaxPixels` | `long` | 16384 x 16384 (268,435,456) | at least 1 | Largest picture, in pixels, that is decoded or produced: an image file, a video frame, a rendered page, the full-size image. |
 | `MaxInputBytes` | `long` | 1 GiB | 1 byte to 2 GiB (`int.MaxValue`) | Largest input read into memory. |
 | `Timeout` | `TimeSpan?` | 60 s | positive, or `null` for none | Upper bound for one call (`Generate*` or `Inspect*`). |
+| `MaxIccProfileBytes` | `int` | 4 MiB | 0 or more; 0 keeps no profile | Largest ICC colour profile kept from an image file. |
 
 - An **image file** or **video frame** above `MaxPixels` fails with `ResourceLimitExceededException`. The pixel count
   is checked from the header, before decoding: a few hundred bytes can declare a 60000 x 60000 image.
@@ -225,6 +226,12 @@ Notes:
   is: between the steps of a reader, the pages of a layout and the passes of the PDF renderer. Work that a native
   library cannot interrupt is bounded before it starts instead (see [security.md](security.md#limits)). A video also
   has its own limit, `VideoOptions.Timeout`. The caller's `CancellationToken` still reports `OperationCanceledException`.
+
+- The **ICC profile** of an image file is copied into every PNG produced from it, so a profile above
+  `MaxIccProfileBytes` is left out, and so is one that is not well formed (no profile header, or fewer bytes than
+  its header declares) or that describes another kind of pixel than the thumbnails have (the print profile of a
+  CMYK picture, whose thumbnails are RGB). The picture is still produced, without a profile; no exception is
+  thrown. Most RGB and grey profiles are a few kilobytes, so lower the limit if your outputs must stay small.
 
 Other limits are fixed and cannot be configured; see [security.md](security.md#limits).
 

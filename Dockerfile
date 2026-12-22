@@ -11,7 +11,7 @@
 #   Calibri -> Carlito, Cambria -> Caladea, Arial / Times New Roman / Courier New -> Liberation Sans / Serif / Mono;
 #   DejaVu stands in for Verdana, Tahoma, Segoe UI and Consolas.
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /src
 COPY global.json Directory.Build.props Directory.Packages.props README.md THIRD-PARTY-NOTICES.md ./
 COPY src/ src/

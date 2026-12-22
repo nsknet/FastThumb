@@ -299,31 +299,32 @@ internal static class XpsReader
             }
             if (data is not XElement geometry) return null;
             bool? figureNonZero = null;
-            SKPath path;
+            using var builder = new SKPathBuilder();
             if ((string?)geometry.Attribute("Figures") is { } figures)
             {
                 var (pathData, nonZero) = StripFillRule(figures);
                 figureNonZero = nonZero;
-                path = SKPath.ParseSvgPathData(pathData) ?? new SKPath();
+                using var parsedFigures = SKPath.ParseSvgPathData(pathData);
+                if (parsedFigures != null) builder.AddPath(parsedFigures, SKPathAddMode.Append);
             }
-            else path = new SKPath();
             foreach (var figure in geometry.Elements().Where(e => e.Name.LocalName == "PathFigure"))
             {
                 var start = Numbers((string?)figure.Attribute("StartPoint") ?? "");
                 if (start.Length < 2) continue;
-                path.MoveTo(start[0], start[1]);
+                builder.MoveTo(start[0], start[1]);
                 foreach (var segment in figure.Elements())
                 {
                     var p = Numbers((string?)segment.Attribute("Points") ?? (string?)segment.Attribute("Point") ?? "");
                     switch (segment.Name.LocalName)
                     {
-                        case "PolyBezierSegment": for (var i = 0; i + 5 < p.Length; i += 6) path.CubicTo(p[i], p[i + 1], p[i + 2], p[i + 3], p[i + 4], p[i + 5]); break;
-                        case "PolyQuadraticBezierSegment": for (var i = 0; i + 3 < p.Length; i += 4) path.QuadTo(p[i], p[i + 1], p[i + 2], p[i + 3]); break;
-                        default: for (var i = 0; i + 1 < p.Length; i += 2) path.LineTo(p[i], p[i + 1]); break;   // lines; an arc is cut to its chord
+                        case "PolyBezierSegment": for (var i = 0; i + 5 < p.Length; i += 6) builder.CubicTo(p[i], p[i + 1], p[i + 2], p[i + 3], p[i + 4], p[i + 5]); break;
+                        case "PolyQuadraticBezierSegment": for (var i = 0; i + 3 < p.Length; i += 4) builder.QuadTo(p[i], p[i + 1], p[i + 2], p[i + 3]); break;
+                        default: for (var i = 0; i + 1 < p.Length; i += 2) builder.LineTo(p[i], p[i + 1]); break;   // lines; an arc is cut to its chord
                     }
                 }
-                if ((string?)figure.Attribute("IsClosed") == "true") path.Close();
+                if ((string?)figure.Attribute("IsClosed") == "true") builder.Close();
             }
+            var path = builder.Detach();
             var fillRule = (string?)geometry.Attribute("FillRule");
             path.FillType = fillRule != null ? (fillRule == "NonZero" ? SKPathFillType.Winding : SKPathFillType.EvenOdd)
                 : (figureNonZero == true ? SKPathFillType.Winding : SKPathFillType.EvenOdd);
@@ -407,7 +408,7 @@ internal static class XpsReader
                     else if (character < text.Length)
                     {
                         var pair = char.IsHighSurrogate(text[character]) && character + 1 < text.Length;
-                        glyph = typeface.GetGlyph(pair ? char.ConvertToUtf32(text[character], text[character + 1]) : text[character]);
+                        glyph = font.GetGlyph(pair ? char.ConvertToUtf32(text[character], text[character + 1]) : text[character]);
                         if (pair && clusterCharacters == 1) clusterCharacters = 2;
                     }
                     else continue;

@@ -5,6 +5,40 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Clipping paths**: `ClippingPath.ClipOnBackground`, `ClipOnBackgroundOwned` and `ClipOnBackgroundToStream` apply the
+  Photoshop clipping path of a TIFF, JPEG or PSD, flatten the picture on a background colour, optionally pad it to a
+  square and return a PNG.
+- **Results outside the large object heap**: `ThumbnailGenerator.GenerateOwned`, `GenerateFromFileOwned` and
+  `GenerateOwnedAsync` return a disposable `OwnedThumbnailResult` whose PNG outputs are in unmanaged memory on .NET 8 and
+  later.
+- **PNG row filter**: `ThumbnailOptions.PngFilter` (`Auto`, `None`, `Up`).
+- **ICC profile limit**: `ResourceLimits.MaxIccProfileBytes`, 4 MiB by default, 0 to keep no profile.
+- **.NET 11**: the package also targets `net11.0`.
+
+### Changed
+
+- Image files and video frames are processed by FastThumb's own pipeline: managed decoders for common 8-bit TIFF and PNG
+  files, a SIMD Lanczos-3 resizer and a parallel PNG encoder. libvips is still used for other formats and for WebP and
+  JPEG output. **Pixels and file sizes differ from those of 1.7.0.**
+- PNG thumbnails of image files and video frames use the `Up` row filter and are smaller; rendered document pages keep
+  no filter.
+- PNG thumbnails of image files carry no metadata of the source other than its ICC profile.
+- Serial and parallel encoding (`EncodeInParallel`) give the same pixels, no longer necessarily the same PNG bytes.
+- An ICC profile that is not well formed, exceeds `MaxIccProfileBytes` or describes another kind of pixel than the output
+  (a CMYK print profile) is left out of the thumbnails.
+- A truncated or corrupt image that libvips could partly decode now fails with `InvalidDocumentException`.
+- **SkiaSharp 4.159.0** (from 3.119.4): an application that also uses SkiaSharp is moved to 4.x with it. libvips is
+  8.18.8 and PDFium 162.0.8230.
+
+### Fixed
+
+- An image declaring dimensions whose product overflows 64 bits is refused by the `MaxPixels` check.
+- A failure inside a parallel encode is reported as its own exception, not as `AggregateException`.
+
 ## [1.7.0] - 2026-12-08
 
 ### Added
@@ -220,6 +254,7 @@ First public release.
 - **Dockerfile** for the command-line tool with fontconfig and metric-compatible fonts.
 - Documentation: architecture, formats, options, security, native components, Linux and fonts, command-line tool.
 
+[Unreleased]: https://github.com/nsknet/FastThumb/compare/v1.7.0...HEAD
 [1.7.0]: https://github.com/nsknet/FastThumb/releases/tag/v1.7.0
 [1.6.0]: https://github.com/nsknet/FastThumb/releases/tag/v1.6.0
 [1.5.0]: https://github.com/nsknet/FastThumb/releases/tag/v1.5.0

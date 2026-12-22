@@ -57,6 +57,22 @@ public enum ThumbnailFormat
     Jpeg,
 }
 
+/// <summary>
+/// PNG row filter. Decoded pixels are identical whichever filter is chosen; only file size and encoding time differ.
+/// </summary>
+public enum PngFilter
+{
+    /// <summary>
+    /// Uses <see cref="Up"/> for raster images and video frames (10–30% smaller PNGs), and <see cref="None"/> for rendered
+    /// document pages (faster and smaller for crisp anti-aliased text).
+    /// </summary>
+    Auto,
+    /// <summary>No row filter: scanlines are compressed as-is.</summary>
+    None,
+    /// <summary>Sub-vertical filter: each row is stored as its byte-wise difference from the row above.</summary>
+    Up,
+}
+
 /// <summary>How a frame is taken from a video.</summary>
 public sealed record VideoOptions
 {
@@ -102,6 +118,16 @@ public sealed record ResourceLimits
     /// Default 60 s. Must be positive. A video has its own, <see cref="VideoOptions.Timeout"/>.
     /// </summary>
     public TimeSpan? Timeout { get; init; } = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Largest ICC colour profile kept from an image file. The profile is copied into every PNG produced from the picture,
+    /// so a file of a few megabytes with a large one would otherwise give that many megabytes for each size asked for.
+    /// A larger profile is dropped, and so is one that is not well formed (no profile header, or fewer bytes than the
+    /// header declares) or that describes another kind of pixel than the thumbnails have (the print profile of a CMYK
+    /// picture, whose thumbnails are RGB); the picture is still produced, without a profile. Most RGB and grey profiles
+    /// are a few kilobytes. 0 keeps none. Default 4 MiB.
+    /// </summary>
+    public int MaxIccProfileBytes { get; init; } = 4 << 20;
 }
 
 /// <summary>
@@ -173,6 +199,12 @@ public sealed record ThumbnailOptions
     public int PngCompressionLevel { get; init; } = 3;
 
     /// <summary>
+    /// PNG row filter. Default: <see cref="PngFilter.Auto"/> (<see cref="PngFilter.Up"/> for raster images and video frames,
+    /// <see cref="PngFilter.None"/> for rendered document pages).
+    /// </summary>
+    public PngFilter PngFilter { get; init; } = PngFilter.Auto;
+
+    /// <summary>
     /// Encode the sizes of one input at the same time (the encoders are single-threaded): about a quarter less time per input
     /// for some more CPU. A service that already processes many inputs at once can turn it off.
     /// </summary>
@@ -206,12 +238,14 @@ public sealed record ThumbnailOptions
         if (!Enum.IsDefined(Format)) throw new ArgumentException("Unknown format.", nameof(Format));
         if (Quality is < 1 or > 100) throw new ArgumentException("Quality must be between 1 and 100.", nameof(Quality));
         if (PngCompressionLevel is < 0 or > 9) throw new ArgumentException("PNG compression level must be between 0 and 9.", nameof(PngCompressionLevel));
+        if (!Enum.IsDefined(PngFilter)) throw new ArgumentException("Unknown PNG filter.", nameof(PngFilter));
         if (!(Video.Position is >= 0 and <= 1)) throw new ArgumentException("Video position must be between 0 and 1.", nameof(Video));
         // zero or negative would mean no deadline at all in the native decoder
         if (Video.Timeout <= TimeSpan.Zero || Video.Timeout.TotalMilliseconds > int.MaxValue)
             throw new ArgumentException("Video timeout must be positive (at most about 24 days).", nameof(Video));
         if (Limits.MaxPixels < 1) throw new ArgumentException("MaxPixels must be positive.", nameof(Limits));
         if (Limits.MaxInputBytes is < 1 or > int.MaxValue) throw new ArgumentException("MaxInputBytes must be between 1 byte and 2 GiB.", nameof(Limits));
+        if (Limits.MaxIccProfileBytes < 0) throw new ArgumentException("MaxIccProfileBytes must not be negative (0 keeps no profile).", nameof(Limits));
         if (Limits.Timeout is { } timeout && (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue))
             throw new ArgumentException("Timeout must be positive (at most about 24 days), or null for none.", nameof(Limits));
     }

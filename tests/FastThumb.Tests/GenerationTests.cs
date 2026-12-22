@@ -215,11 +215,21 @@ public class GenerationTests
     }
 
     [Fact]
-    public void Serial_and_parallel_encoding_give_the_same_bytes()
+    public void Serial_and_parallel_encoding_give_the_same_pixels()
     {
         var parallel = Generate(Samples.Pptx, Small with { EncodeInParallel = true });
+        var parallelAgain = Generate(Samples.Pptx, Small with { EncodeInParallel = true });
         var serial = Generate(Samples.Pptx, Small with { EncodeInParallel = false });
-        Assert.Equal(parallel.Images.Select(i => i.Data), serial.Images.Select(i => i.Data));
+        // Repeated runs with the same mode are byte-identical; serial vs parallel (multi-stripe deflate) are pixel-identical.
+        Assert.Equal(parallel.Images.Select(i => i.Data), parallelAgain.Images.Select(i => i.Data));
+        Assert.Equal(parallel.Images.Count, serial.Images.Count);
+        for (var i = 0; i < parallel.Images.Count; i++)
+        {
+            using var a = NetVips.Image.NewFromBuffer(parallel.Images[i].Data);
+            using var b = NetVips.Image.NewFromBuffer(serial.Images[i].Data);
+            Assert.Equal((a.Width, a.Height, a.Bands), (b.Width, b.Height, b.Bands));
+            Assert.Equal(a.WriteToMemory<byte>(), b.WriteToMemory<byte>());
+        }
     }
 
     [Fact]

@@ -85,6 +85,7 @@ internal static class Inspector
         int width, height;
         try
         {
+            Images.VipsInit.Ensure();
             using var image = NetVips.Image.NewFromBuffer(data);
             (width, height) = (image.Width, image.Height);
             // EXIF orientations 5 to 8 turn the picture a quarter: displayed, it is the other way round

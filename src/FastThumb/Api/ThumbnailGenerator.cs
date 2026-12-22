@@ -140,6 +140,41 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
         return await Task.Run(() => Generate(data, fileName, cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Zero-LOH disposable variant of <see cref="Generate(ReadOnlyMemory{byte}, string?, CancellationToken)"/>:
+    /// PNG outputs are stored in unmanaged memory on .NET 8+ and released deterministically on <see cref="OwnedThumbnailResult.Dispose"/>.
+    /// </summary>
+    public OwnedThumbnailResult GenerateOwned(ReadOnlyMemory<byte> data, string? fileName = null, CancellationToken cancellationToken = default)
+    {
+        if (data.Length > Options.Limits.MaxInputBytes) throw Thumbnailer.TooLarge(Options);
+        var array = AsArray(data);
+        return Run("generate", array.Length, () => Thumbnailer.CreateOwned(array, Extension(fileName), Options), cancellationToken, Options.Limits.Timeout);
+    }
+
+    /// <summary>Zero-LOH disposable variant of <see cref="Generate(Stream, string?, CancellationToken)"/>.</summary>
+    public OwnedThumbnailResult GenerateOwned(Stream stream, string? fileName = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return Run("generate", null, () => Thumbnailer.CreateOwned(stream, Extension(fileName), Options), cancellationToken, Options.Limits.Timeout);
+    }
+
+    /// <summary>Zero-LOH disposable variant of <see cref="GenerateFromFile(string, CancellationToken)"/>.</summary>
+    public OwnedThumbnailResult GenerateFromFileOwned(string path, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1, FileOptions.SequentialScan);
+        return GenerateOwned(file, Path.GetFileName(path), cancellationToken);
+    }
+
+    /// <summary>Zero-LOH disposable variant of <see cref="GenerateAsync(Stream, string?, CancellationToken)"/>.</summary>
+    public async Task<OwnedThumbnailResult> GenerateOwnedAsync(Stream stream, string? fileName = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (stream.CanSeek) return await Task.Run(() => GenerateOwned(stream, fileName, cancellationToken), cancellationToken).ConfigureAwait(false);
+        var data = await Thumbnailer.ReadAllAsync(stream, Options, cancellationToken).ConfigureAwait(false);
+        return await Task.Run(() => GenerateOwned(data, fileName, cancellationToken), cancellationToken).ConfigureAwait(false);
+    }
+
     /// <inheritdoc />
     public DocumentInfo Inspect(ReadOnlyMemory<byte> data, string? fileName = null, CancellationToken cancellationToken = default)
     {
@@ -190,8 +225,9 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
             Telemetry.Succeeded(activity, operation, started, result);
             return result;
         }
-        catch (Exception e)
+        catch (Exception caught)
         {
+            var e = Unwrap(caught);
             var timedOut = e is OperationCanceledException && !cancellationToken.IsCancellationRequested && deadline is { IsCancellationRequested: true };
             var thrown = timedOut ? new TimeoutException($"The file took longer than {timeout!.Value.TotalSeconds:0.#} s (ResourceLimits.Timeout).", e)
                 // the caller's own cancellation comes back with the caller's token, not the one linked to the time limit
@@ -199,14 +235,41 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
                     ? cancelled.CancellationToken == cancellationToken ? e : new OperationCanceledException(e.Message, e, cancellationToken)
                 : Translate(e) ?? e;
             Telemetry.Failed(activity, operation, started, thrown);
-            if (ReferenceEquals(thrown, e)) throw;
+            if (ReferenceEquals(thrown, caught)) throw;
+            // taken out of what a parallel loop wrapped it in: thrown again with the stack of where it happened
+            if (ReferenceEquals(thrown, e)) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e).Throw();
             throw thrown;
         }
         finally { Guard.Cancellation = previous; }
     }
 
+    /// <summary>
+    /// What a parallel loop made of the exception of one of its bodies: that exception, and when several bodies failed, the
+    /// first that says why (the others are mostly the cancellations that followed it). Any other exception is returned as it is.
+    /// </summary>
+    internal static Exception Unwrap(Exception e)
+    {
+        if (e is not AggregateException aggregate) return e;
+        var inner = aggregate.Flatten().InnerExceptions;
+        if (inner.Count == 0) return e;
+        foreach (var one in inner)
+            if (one is not OperationCanceledException) return one;
+        return inner[0];
+    }
+
+    /// <summary>
+    /// Throws <paramref name="caught"/> as the documented public type when it has one, or without the
+    /// <see cref="AggregateException"/> a parallel loop put around it; returns when it is to be rethrown as it is.
+    /// </summary>
+    internal static void ThrowTranslated(Exception caught)
+    {
+        var e = Unwrap(caught);
+        if (Translate(e) is { } translated) throw translated;
+        if (!ReferenceEquals(e, caught)) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e).Throw();
+    }
+
     /// <summary>Internal errors as the documented public types; null keeps the exception as it is.</summary>
-    private static Exception? Translate(Exception e) => e switch
+    internal static Exception? Translate(Exception e) => e switch
     {
         ThumbnailException => null,
         InsufficientExecutionStackException => new ResourceLimitExceededException("The document is nested too deeply.", e),

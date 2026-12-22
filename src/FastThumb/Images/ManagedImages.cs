@@ -8,15 +8,19 @@ namespace FastThumb.Images;
 /// </param>
 internal readonly record struct DecodeRequest(long MaxPixels, Func<int, int, bool> BigEnough)
 {
+    /// <summary>Largest ICC profile kept with the picture (<see cref="ResourceLimits.MaxIccProfileBytes"/>).</summary>
+    public int MaxIccBytes { get; init; } = IccProfiles.DefaultMaxBytes;
+
     public static DecodeRequest Full(long maxPixels) => new(maxPixels, static (_, _) => false);
 
     public void Check(long width, long height)
     {
         if (width <= 0 || height <= 0) throw new InvalidDocumentException($"The image declares a size of {width} x {height} px.");
-        if (width * height > MaxPixels)
+        // by division: two 32-bit header fields multiply to more than a long holds, and the product would come out negative
+        if (width > MaxPixels / height)
             throw new ResourceLimitExceededException($"The image is {width} x {height} px, more than {MaxPixels:N0} pixels (ResourceLimits.MaxPixels).");
         // decoded here into one array of up to 4 bytes a pixel, whatever MaxPixels allows
-        if (width * height > Array.MaxLength / 4)
+        if (width > Array.MaxLength / 4 / height)
             throw new ResourceLimitExceededException($"The image is {width} x {height} px, more than this decoder holds in memory.");
     }
 }
@@ -125,6 +129,7 @@ internal static class ManagedImages
     /// <summary>A preview a file carries in a format libvips reads (JPEG, TIFF), size-checked on its header.</summary>
     public static NetVips.Image Embedded(byte[] encoded, DecodeRequest request)
     {
+        VipsInit.Ensure();
         var image = NetVips.Image.NewFromBuffer(encoded);
         try { request.Check(image.Width, image.Height); }
         catch { image.Dispose(); throw; }
@@ -152,6 +157,7 @@ internal static class ManagedImages
     /// <summary>Interleaved 8-bit pixels (1 grey, 2 grey + alpha, 3 RGB, 4 RGBA bands) as a libvips image.</summary>
     public static unsafe NetVips.Image FromPixels(byte[] pixels, int width, int height, int bands)
     {
+        VipsInit.Ensure();
         fixed (byte* p = pixels)
         {
             using var raw = NetVips.Image.NewFromMemoryCopy((nint)p, (ulong)width * (ulong)height * (ulong)bands, width, height, bands, NetVips.Enums.BandFormat.Uchar);

@@ -111,7 +111,7 @@ internal static class AiPaths
         private readonly List<double> _stack = [];
         private float[]? _array;
         private int _arrayStart = -1;
-        private SKPath _path = new();
+        private readonly SKPathBuilder _path = new();
         private SKPoint _current;
         private int _points;
         private long _tokens;
@@ -355,8 +355,7 @@ internal static class AiPaths
 
         private void Draw(bool fill, bool stroke, bool evenOdd)
         {
-            var path = _path;
-            _path = new SKPath();
+            var path = _path.Detach();                 // and the builder starts the next path empty
             using (path)
             {
                 if (_clip)
