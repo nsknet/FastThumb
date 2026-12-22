@@ -22,14 +22,14 @@ documentation fixes are all welcome.
 
 ## Building
 
-Requirements: the .NET 10 SDK (the exact band is in [global.json](global.json)) and, to run the `net6.0` and `net8.0`
-tests, the .NET 6 and .NET 8 runtimes.
+Requirements: the .NET 11 SDK (the exact band is in [global.json](global.json)) and, to run the `net6.0`, `net8.0` and
+`net10.0` tests, the .NET 6, .NET 8 and .NET 10 runtimes.
 
 ```bash
 dotnet build FastThumb.slnx -c Release
 ```
 
-Warnings are errors. The library targets `net462`, `net6.0`, `net8.0` and `net10.0`; the command-line tool targets
+Warnings are errors. The library targets `net462`, `net6.0`, `net8.0`, `net10.0` and `net11.0`; the command-line tool targets
 `net8.0` and rolls forward. APIs newer than a target come from the source-only Polyfill package or from
 `src/FastThumb/Polyfills/`; keep `#if` to those files and the two native interop files (`Video/VideoFrame.cs`,
 `Scene/Pdfium.cs`).
@@ -42,7 +42,7 @@ On Linux, install fontconfig and the fonts listed in [docs/linux.md](docs/linux.
 dotnet test FastThumb.slnx -c Release
 ```
 
-- Tests run on `net6.0`, `net8.0`, `net10.0` and, on Windows, `net472` (which loads the `net462` library; on Windows
+- Tests run on `net6.0`, `net8.0`, `net10.0`, `net11.0` and, on Windows, `net472` (which loads the `net462` library; on Windows
   on Arm `net481`, as an arm64 process).
 - Test inputs are **generated in code** (`tests/FastThumb.Tests/Fixtures`): office documents are assembled from
   their XML parts, PDFs and images are drawn, hostile files are constructed byte by byte. Add new inputs the same

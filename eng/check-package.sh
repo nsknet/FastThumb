@@ -13,7 +13,7 @@ list="$(python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.arg
   || python -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$package")"
 fail=0
 need() { printf '%s\n' "$list" | grep -qx "$1" || { echo "missing: $1" >&2; fail=1; }; }
-for tf in net462 net6.0 net8.0 net10.0; do
+for tf in net462 net6.0 net8.0 net10.0 net11.0; do
   need "lib/$tf/FastThumb.dll"
   need "lib/$tf/FastThumb.xml"
 done

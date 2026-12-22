@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Installs the freshly packed FastThumb package the way a user would and runs it: a new console app (net6.0, net8.0 and
-# net10.0; on Windows also net48, as a 64-bit and as a 32-bit process) with a PackageReference to FastThumb makes
+# Installs the freshly packed FastThumb package the way a user would and runs it: a new console app (net6.0, net8.0,
+# net10.0 and net11.0; on Windows also net48, as a 64-bit and as a 32-bit process) with a PackageReference to FastThumb makes
 # thumbnails of a sheet, a PDF and, when tests/fixtures/video has one, a video.
 #
 #   sh eng/smoke/run.sh <package dir>
@@ -11,7 +11,7 @@ PACKAGES="$(cd "${1:?usage: run.sh <package dir>}" && pwd)"
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 version="$(ls "$PACKAGES"/FastThumb.[0-9]*.nupkg | head -n 1 | sed -E 's/.*FastThumb\.(.*)\.nupkg/\1/')"
 echo "FastThumb $version from $PACKAGES"
-frameworks="net6.0;net8.0;net10.0"
+frameworks="net6.0;net8.0;net10.0;net11.0"
 case "${OS:-}" in Windows_NT) windows=1; frameworks="net48;$frameworks" ;; *) windows=0 ;; esac
 
 WORK="$(mktemp -d 2>/dev/null || mktemp -d -t fastthumb-smoke)"
@@ -48,7 +48,7 @@ EOF
 
 video=""
 for candidate in "$ROOT"/tests/fixtures/video/*.mp4; do [ -f "$candidate" ] && video="$candidate" && break; done
-for tf in net6.0 net8.0 net10.0; do
+for tf in net6.0 net8.0 net10.0 net11.0; do
   echo "== app ($tf)"
   dotnet run --project "$WORK/Smoke.csproj" -c Release -f "$tf" -- "$video"
 done

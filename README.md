@@ -130,7 +130,7 @@ The full list, with what is rendered and the known limitations of each reader, i
 dotnet add package FastThumb
 ```
 
-The package targets **.NET Framework 4.6.2**, **.NET 6**, **.NET 8** and **.NET 10** (so every later .NET too) and
+The package targets **.NET Framework 4.6.2**, **.NET 6**, **.NET 8**, **.NET 10** and **.NET 11** (so every later .NET too) and
 carries the native libraries for all supported platforms. .NET Framework applications need a platform target: see
 [.NET Framework](#net-framework).
 
@@ -383,7 +383,8 @@ Images are identical on .NET 8 and .NET 10. Preview PDFs have identical content,
 
 | Target framework | Used by | Notes |
 |---|---|---|
-| `net10.0` | .NET 10 and later | |
+| `net11.0` | .NET 11 and later | |
+| `net10.0` | .NET 10 | |
 | `net8.0` | .NET 8 and .NET 9 | |
 | `net6.0` | .NET 6 and .NET 7 | Both are out of support from Microsoft. Markdown regular expressions are compiled at first use instead of generated at build time. |
 | `net462` | .NET Framework 4.6.2 to 4.8.1 | Windows only. |
@@ -422,8 +423,8 @@ thumbnail generation in an isolated, resource-limited worker process or containe
 
 ## Building from source
 
-Requirements: the .NET 10 SDK (see [global.json](global.json)), plus the .NET 6 and .NET 8 runtimes to run the `net6.0`
-and `net8.0` tests. On Windows the tests also run on .NET Framework (`net472`; `net481` as an arm64 process on Windows on Arm).
+Requirements: the .NET 11 SDK (see [global.json](global.json)), plus the .NET 6, .NET 8 and .NET 10 runtimes to run the `net6.0`,
+`net8.0` and `net10.0` tests. On Windows the tests also run on .NET Framework (`net472`; `net481` as an arm64 process on Windows on Arm).
 
 ```bash
 dotnet build FastThumb.slnx -c Release
