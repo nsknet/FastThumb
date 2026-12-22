@@ -169,6 +169,7 @@ internal static class PyramidEncoder
                     Guard.Cancellation = cancellation;
                     try
                     {
+                        Guard.Check();
                         if (node.KeyIndex >= 0)
                             encodedSlots[node.KeyIndex] = Save(pixels, options, resolvedFilter, parallel, useOwned);
                         if (node.MakePlaceholder)
@@ -194,6 +195,7 @@ internal static class PyramidEncoder
 
                 void RunChildren()
                 {
+                    cancellation.ThrowIfCancellationRequested();
                     if (!parallel || node.Children.Count <= 1)
                     {
                         foreach (var c in node.Children) RunChild(c, parallel);
@@ -217,7 +219,10 @@ internal static class PyramidEncoder
                 // holding two giant buffers + two stripe sets alive simultaneously (~150-300 MB less Peak RAM at x8).
                 if (parallel && hasSelf && hasChildren && pixels.ByteLength < 20 * 1024 * 1024)
                 {
-                    Parallel.Invoke(new ParallelOptions { CancellationToken = cancellation }, RunSelf, RunChildren);
+                    // Without the token: Parallel.Invoke throws an InvalidOperationException when it is cancelled between
+                    // making its first task and running it, and does not wait for the other one, which would go on
+                    // reading pixels that the caller frees. Both look at the token themselves.
+                    Parallel.Invoke(RunSelf, RunChildren);
                 }
                 else
                 {

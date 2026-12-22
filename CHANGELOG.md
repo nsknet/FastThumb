@@ -40,6 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A failure inside a parallel encode is reported as its own exception, not as `AggregateException`.
 - PNG and TIFF images could stop the process on Windows with .NET 10 or 11 on a processor with AVX-512: the runtime's
   zlib reads a few bytes past the buffer it is given. It no longer gets the last bytes of a pixel buffer.
+- A time limit or cancellation that came at the start of a parallel encode could surface as `InvalidOperationException`,
+  with part of the encode still running on pixels already freed.
 
 ## [1.7.0] - 2026-12-08
 
