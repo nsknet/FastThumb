@@ -479,15 +479,13 @@ internal static unsafe class FastTiffDecoder
         dec.Reset();
         var inPos = 0;
         var total = 0;
+        Span<byte> tail = stackalloc byte[InflateTail.Scratch];
         while (total < dstLen && inPos < srcLen)
         {
             token.ThrowIfCancellationRequested();
-            var chunkOut = Math.Min(262_144, dstLen - total);
-            var status = dec.Decompress(
-                new ReadOnlySpan<byte>(src + inPos, srcLen - inPos),
-                new Span<byte>(dst + total, chunkOut),
-                out var consumed,
-                out var written);
+            var into = InflateTail.Target(dst, total, dstLen, tail, out var viaTail);
+            var status = dec.Decompress(new ReadOnlySpan<byte>(src + inPos, srcLen - inPos), into, out var consumed, out var written);
+            if (viaTail) into.Slice(0, written).CopyTo(new Span<byte>(dst + total, written));
             inPos += consumed;
             total += written;
             if (status == OperationStatus.Done) return total == dstLen;
@@ -500,13 +498,15 @@ internal static unsafe class FastTiffDecoder
         {
             using var ums = new UnmanagedMemoryStream(src, srcLen);
             using var z = new ZLibStream(ums, CompressionMode.Decompress, leaveOpen: true);
-            var outSpan = new Span<byte>(dst, dstLen);
+            Span<byte> tail = stackalloc byte[InflateTail.Scratch];
             var total = 0;
             while (total < dstLen)
             {
                 token.ThrowIfCancellationRequested();
-                var n = z.Read(outSpan.Slice(total, Math.Min(262_144, dstLen - total)));
+                var into = InflateTail.Target(dst, total, dstLen, tail, out var viaTail);
+                var n = z.Read(into);
                 if (n == 0) break;
+                if (viaTail) into.Slice(0, n).CopyTo(new Span<byte>(dst + total, n));
                 total += n;
             }
             return total == dstLen;

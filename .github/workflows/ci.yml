@@ -74,6 +74,12 @@ jobs:
 
       - run: dotnet build FastThumb.slnx -c Release
 
+      # native code picks its path by the processor, and the runners do not all have the same one
+      - name: Processor (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+
       # every target framework of the tests: net6.0, net8.0, net10.0, net11.0, and on Windows net472 (the net462 library), or
       # net481 as an arm64 process on Windows on Arm
       # --blame-crash: a test host that dies leaves the names of the tests that were running, and a dump, with the results
@@ -86,7 +92,6 @@ jobs:
         if: failure() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          (Get-CimInstance Win32_Processor).Name
           if (Test-Path "$env:RUNNER_TEMP/fuzz-case.txt") { "last generated case: $(Get-Content "$env:RUNNER_TEMP/fuzz-case.txt")" }
           $dumps = Get-ChildItem artifacts/test-results -Recurse -Filter *.dmp
           if (-not $dumps) { "no crash dump"; exit 0 }
@@ -95,7 +100,7 @@ jobs:
           if (-not $cdb) { dotnet tool install --tool-path "$env:RUNNER_TEMP/tools" dotnet-dump }
           foreach ($dump in $dumps) {
             "==== $($dump.Name)"
-            if ($cdb) { & $cdb.FullName -z $dump.FullName -y "srv*$env:RUNNER_TEMP/symbols*https://msdl.microsoft.com/download/symbols" -c ".lines; .exr -1; .ecxr; ub @rip L8; u @rip L4; kn 40; q" }
+            if ($cdb) { & $cdb.FullName -z $dump.FullName -y "srv*$env:RUNNER_TEMP/symbols*https://msdl.microsoft.com/download/symbols" -c ".lines; .exr -1; ~*kn 16; q" }
             else { & "$env:RUNNER_TEMP/tools/dotnet-dump" analyze $dump.FullName -c "registers" -c "clrstack -f" -c "exit" }
           }
 

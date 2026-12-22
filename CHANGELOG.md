@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - An image declaring dimensions whose product overflows 64 bits is refused by the `MaxPixels` check.
 - A failure inside a parallel encode is reported as its own exception, not as `AggregateException`.
+- PNG and TIFF images could stop the process on Windows with .NET 10 or 11 on a processor with AVX-512: the runtime's
+  zlib reads a few bytes past the buffer it is given. It no longer gets the last bytes of a pixel buffer.
 
 ## [1.7.0] - 2026-12-08
 
