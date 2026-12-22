@@ -76,7 +76,8 @@ jobs:
 
       # every target framework of the tests: net6.0, net8.0, net10.0, net11.0, and on Windows net472 (the net462 library), or
       # net481 as an arm64 process on Windows on Arm
-      - run: dotnet test FastThumb.slnx -c Release --no-build --logger trx --results-directory artifacts/test-results
+      # --blame-crash: a test host that dies leaves the names of the tests that were running, and a dump, with the results
+      - run: dotnet test FastThumb.slnx -c Release --no-build --logger trx --blame-crash --blame-crash-dump-type mini --results-directory artifacts/test-results
 
       - name: CLI smoke test
         run: dotnet src/FastThumb.Cli/bin/Release/net8.0/FastThumb.Cli.dll info
