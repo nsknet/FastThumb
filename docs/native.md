@@ -4,9 +4,9 @@ FastThumb's readers, layout and PDF writer are managed code. Four native librari
 
 | Library | Version | Job | Comes from | License |
 |---|---|---|---|---|
-| Skia (through SkiaSharp) | SkiaSharp 3.119.4 | Draws pages, resolves and measures fonts, decodes pictures embedded in documents, decodes BMP and ICO files | NuGet: `SkiaSharp`, `SkiaSharp.NativeAssets.Linux` | BSD-3-Clause (SkiaSharp: MIT) |
-| PDFium | 159.0.8152 | Renders PDF pages | NuGet: `bblanchon.PDFium.Win32`, `bblanchon.PDFium.Linux`, `bblanchon.PDFium.macOS` | BSD-3-Clause / Apache-2.0 |
-| libvips (through NetVips) | NetVips 3.2.0, libvips 8.18.7 | Decodes image files, resizes, encodes PNG, WebP and JPEG | NuGet: `NetVips`, `NetVips.Native` | LGPL-2.1-or-later (NetVips: MIT), loaded dynamically |
+| Skia (through SkiaSharp) | SkiaSharp 4.159.0 | Draws pages, resolves and measures fonts, decodes pictures embedded in documents, decodes BMP and ICO files | NuGet: `SkiaSharp`, `SkiaSharp.NativeAssets.Linux` | BSD-3-Clause (SkiaSharp: MIT) |
+| PDFium | 162.0.8230 | Renders PDF pages | NuGet: `bblanchon.PDFium.Win32`, `bblanchon.PDFium.Linux`, `bblanchon.PDFium.macOS` | BSD-3-Clause / Apache-2.0 |
+| libvips (through NetVips) | NetVips 3.2.0, libvips 8.18.8 | Decodes image files, resizes, encodes PNG, WebP and JPEG | NuGet: `NetVips`, `NetVips.Native` | LGPL-2.1-or-later (NetVips: MIT), loaded dynamically |
 | thumbvideo | FFmpeg n9.0.2, dav1d 1.5.4 | Takes one frame from a video | Built from [native/thumbvideo](../native/thumbvideo) in this repository | LGPL-2.1-or-later as a binary |
 
 The first three are restored by NuGet; nothing has to be built for them. Only `thumbvideo` is built from this
@@ -17,7 +17,7 @@ repository. Versions are pinned in [Directory.Packages.props](../Directory.Packa
 `fastthumb info` prints the versions that are actually loaded and checks that each library works:
 
 ```text
-libvips    8.18.7
+libvips    8.18.8
 skia       ...
 thumbvideo thumbvideo 1, FFmpeg n9.0.2, dav1d 1.5.4
 pdfium     renders a page: yes

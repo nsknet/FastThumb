@@ -1,3 +1,5 @@
+using System.Buffers;
+
 namespace FastThumb;
 
 /// <summary>Input format, recognised from the content (the file name only breaks ties between plain-text formats).</summary>
@@ -192,6 +194,141 @@ public sealed class ThumbnailResult
 
     /// <summary>The thumbnail made for a requested size, or <c>null</c>.</summary>
     public Thumbnail? Find(int maxDimension) => Images.FirstOrDefault(image => image.MaxDimension == maxDimension);
+}
+
+/// <summary>
+/// One encoded thumbnail belonging to an <see cref="OwnedThumbnailResult"/>. Backed by unmanaged memory on .NET 8+
+/// (zero Large Object Heap allocation for PNG outputs); valid until the parent <see cref="OwnedThumbnailResult"/> is disposed.
+/// </summary>
+public sealed class OwnedThumbnail
+{
+    private readonly OwnedThumbnailResult _owner;
+    private readonly ReadOnlyMemory<byte> _data;
+
+    internal OwnedThumbnail(OwnedThumbnailResult owner, int? maxDimension, int width, int height, ThumbnailFormat format, ReadOnlyMemory<byte> data)
+    {
+        _owner = owner;
+        MaxDimension = maxDimension;
+        Width = width;
+        Height = height;
+        Format = format;
+        _data = data;
+    }
+
+    /// <summary>The requested longest side (one of <see cref="ThumbnailOptions.Sizes"/>), or <c>null</c> for the full-size image.</summary>
+    public int? MaxDimension { get; }
+
+    /// <summary>Whether this is the full-size image (<see cref="ThumbnailOptions.IncludeFullSize"/>).</summary>
+    public bool IsFullSize => MaxDimension is null;
+
+    /// <summary>Width in pixels.</summary>
+    public int Width { get; }
+
+    /// <summary>Height in pixels.</summary>
+    public int Height { get; }
+
+    /// <summary>The encoding actually written.</summary>
+    public ThumbnailFormat Format { get; }
+
+    /// <summary>The encoded image bytes. Valid until the parent <see cref="OwnedThumbnailResult"/> is disposed.</summary>
+    public ReadOnlyMemory<byte> Data
+    {
+        get
+        {
+            _owner.ThrowIfDisposed();
+            return _data;
+        }
+    }
+
+    /// <summary>A short name for the size: the number of pixels, or "full".</summary>
+    public string Name => MaxDimension?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "full";
+
+    /// <inheritdoc />
+    public override string ToString() => $"{Name}: {Width} x {Height} {Format}, {_data.Length:N0} bytes";
+}
+
+/// <summary>
+/// Disposable zero-LOH result of <see cref="ThumbnailGenerator.GenerateOwned(ReadOnlyMemory{byte}, string?, CancellationToken)"/>.
+/// Dispose when finished reading, saving, or uploading <see cref="Images"/> to immediately release the underlying unmanaged buffers.
+/// </summary>
+public sealed class OwnedThumbnailResult : IDisposable
+{
+    private IMemoryOwner<byte>[]? _owners;
+    private int _disposed;
+
+    internal OwnedThumbnailResult(
+        DocumentFormat format,
+        int pageCount,
+        IReadOnlyList<OwnedThumbnail> images,
+        IMemoryOwner<byte>[] owners,
+        byte[]? previewPdf,
+        ThumbnailTimings timings)
+    {
+        Format = format;
+        PageCount = pageCount;
+        Images = images;
+        _owners = owners;
+        PreviewPdf = previewPdf;
+        Timings = timings;
+    }
+
+    internal OwnedThumbnailResult With(IReadOnlyList<string>? pageTexts, ThumbnailPlaceholder? placeholder, bool hasMorePages)
+    {
+        PageTexts = pageTexts;
+        Placeholder = placeholder;
+        HasMorePages = hasMorePages;
+        return this;
+    }
+
+    internal void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(OwnedThumbnailResult));
+    }
+
+    /// <summary>The format recognised from the content.</summary>
+    public DocumentFormat Format { get; }
+
+    /// <summary>Number of pages; an image or a video counts as one.</summary>
+    public int PageCount { get; }
+
+    /// <summary>Whether <see cref="ThumbnailOptions.MaxPages"/> left pages out.</summary>
+    public bool HasMorePages { get; private set; }
+
+    /// <summary>The plain text of each page, page 1 first, or <c>null</c> if <see cref="ThumbnailOutputs.Text"/> was not requested.</summary>
+    public IReadOnlyList<string>? PageTexts { get; private set; }
+
+    /// <summary>All of <see cref="PageTexts"/> in one string, or <c>null</c> if text was not requested.</summary>
+    public string? Text => PageTexts is null ? null
+        : string.Join("\n\n", PageTexts.Select(page => page.TrimEnd('\n')).Where(page => page.Length > 0));
+
+    /// <summary>A tiny preview to show while the thumbnail loads, or <c>null</c> if not requested.</summary>
+    public ThumbnailPlaceholder? Placeholder { get; private set; }
+
+    /// <summary>The thumbnails backed by unmanaged buffers (disposed together with this result).</summary>
+    public IReadOnlyList<OwnedThumbnail> Images { get; }
+
+    /// <summary>A PDF of every page, or <c>null</c>.</summary>
+    public byte[]? PreviewPdf { get; }
+
+    /// <summary>Time spent in each stage.</summary>
+    public ThumbnailTimings Timings { get; }
+
+    /// <summary>The full-size image, or <c>null</c> if it was not requested.</summary>
+    public OwnedThumbnail? FullSize => Images.FirstOrDefault(image => image.IsFullSize);
+
+    /// <summary>The thumbnail made for a requested size, or <c>null</c>.</summary>
+    public OwnedThumbnail? Find(int maxDimension) => Images.FirstOrDefault(image => image.MaxDimension == maxDimension);
+
+    /// <summary>Releases all underlying image buffers deterministically.</summary>
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        var owners = Interlocked.Exchange(ref _owners, null);
+        if (owners == null) return;
+        for (var i = 0; i < owners.Length; i++)
+            owners[i]?.Dispose();
+    }
 }
 
 /// <summary>

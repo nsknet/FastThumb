@@ -41,6 +41,7 @@ internal static class Telemetry
         var (format, pages) = result switch
         {
             ThumbnailResult r => (r.Format, r.PageCount),
+            OwnedThumbnailResult o => (o.Format, o.PageCount),
             DocumentInfo i => (i.Format, i.PageCount ?? 0),
             _ => (DocumentFormat.Unknown, 0),
         };
@@ -50,19 +51,35 @@ internal static class Telemetry
         if (pages > 0) Pages.Add(pages, operationTag, formatTag);
         activity?.SetTag("fastthumb.format", format.ToString());
         activity?.SetTag("fastthumb.page_count", pages);
-        if (result is not ThumbnailResult thumbnails) return;
 
         long images = 0;
-        foreach (var image in thumbnails.Images) images += image.Data.Length;
-        var pdf = thumbnails.PreviewPdf?.Length ?? 0;
+        int imageCount;
+        long pdf;
+        ThumbnailTimings timings;
+        if (result is ThumbnailResult thumbnails)
+        {
+            foreach (var image in thumbnails.Images) images += image.Data.Length;
+            imageCount = thumbnails.Images.Count;
+            pdf = thumbnails.PreviewPdf?.Length ?? 0;
+            timings = thumbnails.Timings;
+        }
+        else if (result is OwnedThumbnailResult owned)
+        {
+            foreach (var image in owned.Images) images += image.Data.Length;
+            imageCount = owned.Images.Count;
+            pdf = owned.PreviewPdf?.Length ?? 0;
+            timings = owned.Timings;
+        }
+        else return;
+
         if (images > 0) OutputSize.Add(images, formatTag, new KeyValuePair<string, object?>("fastthumb.output", "image"));
         if (pdf > 0) OutputSize.Add(pdf, formatTag, new KeyValuePair<string, object?>("fastthumb.output", "pdf"));
         if (activity is null) return;
-        activity.SetTag("fastthumb.image_count", thumbnails.Images.Count);
+        activity.SetTag("fastthumb.image_count", imageCount);
         activity.SetTag("fastthumb.output.size", images + pdf);
-        activity.SetTag("fastthumb.render.duration", thumbnails.Timings.Render.TotalSeconds);
-        activity.SetTag("fastthumb.pdf.duration", thumbnails.Timings.PreviewPdf.TotalSeconds);
-        activity.SetTag("fastthumb.encode.duration", thumbnails.Timings.Encode.TotalSeconds);
+        activity.SetTag("fastthumb.render.duration", timings.Render.TotalSeconds);
+        activity.SetTag("fastthumb.pdf.duration", timings.PreviewPdf.TotalSeconds);
+        activity.SetTag("fastthumb.encode.duration", timings.Encode.TotalSeconds);
     }
 
     public static void Failed(Activity? activity, string operation, long started, Exception error)

@@ -179,6 +179,7 @@ internal static unsafe partial class VideoFrame
 
             info = new VideoFrameInfo(native.Width, native.Height, native.Rotation, native.Duration, native.FrameTime,
                 Marshal.PtrToStringUTF8((nint)native.Codec) ?? "", Marshal.PtrToStringUTF8((nint)native.Container) ?? "");
+            Images.VipsInit.Ensure();
             using var packed = NetVips.Image.NewFromMemoryCopy((nint)rgb, (ulong)native.Width * (ulong)native.Height * 3, native.Width, native.Height, 3, NetVips.Enums.BandFormat.Uchar);
             using var srgb = packed.Copy(interpretation: NetVips.Enums.Interpretation.Srgb);
             return native.Rotation switch
@@ -188,6 +189,67 @@ internal static unsafe partial class VideoFrame
                 270 => srgb.Rot(NetVips.Enums.Angle.D270),
                 _ => srgb.Copy(),
             };
+        }
+        finally
+        {
+            if (rgb != null) tv_free(rgb);
+            handle.Free();
+        }
+    }
+
+    /// <summary>
+    /// Takes the frame directly into an upright unmanaged <see cref="Images.PixelBuffer"/> (bypassing libvips).
+    /// </summary>
+    public static Images.PixelBuffer GrabBuffer(Stream stream, out VideoFrameInfo info, double fraction = 0.5, int timeoutMs = 60_000)
+    {
+        if (!stream.CanSeek) throw new ArgumentException("The video stream must be seekable.", nameof(stream));
+        stream.Position = 0;
+
+        var source = new Source(stream);
+        var handle = GCHandle.Alloc(source);
+        Info native;
+        byte* rgb = null;
+        var error = stackalloc byte[256];
+        try
+        {
+            int code;
+#if NET7_0_OR_GREATER
+            try { code = tv_frame(&Read, &Seek, GCHandle.ToIntPtr(handle), fraction, timeoutMs, &native, &rgb, error, 256); }
+#else
+            try { code = tv_frame(ReadCallback, SeekCallback, GCHandle.ToIntPtr(handle), fraction, timeoutMs, &native, &rgb, error, 256); }
+#endif
+            catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+            {
+                throw new UnsupportedFormatException("Video is not supported here: the thumbvideo native library for this platform was not found.", e);
+            }
+            if (code != 0)
+            {
+                if (source.Error is OperationCanceledException canceled) throw canceled;
+                var message = Marshal.PtrToStringUTF8((nint)error) ?? "video error";
+                throw code switch
+                {
+                    -2 or -3 or -4 => new UnsupportedFormatException($"Video: {message}."),
+                    -6 => new TimeoutException($"Video: {message}."),
+                    -7 => new OutOfMemoryException($"Video: {message}."),
+                    -8 => new IOException($"Video: {message}.", source.Error),
+                    _ => new InvalidDocumentException($"Video: {message}."),
+                };
+            }
+
+            info = new VideoFrameInfo(native.Width, native.Height, native.Rotation, native.Duration, native.FrameTime,
+                Marshal.PtrToStringUTF8((nint)native.Codec) ?? "", Marshal.PtrToStringUTF8((nint)native.Container) ?? "");
+            var buf = Images.PixelBuffer.Allocate(native.Width, native.Height, 3);
+            try
+            {
+                Buffer.MemoryCopy(rgb, buf.Pointer, buf.ByteLength, buf.ByteLength);
+                var orientation = native.Rotation switch { 90 => 6, 180 => 3, 270 => 8, _ => 1 };
+                return orientation == 1 ? buf : buf.Orient(orientation);
+            }
+            catch
+            {
+                buf.Dispose();
+                throw;
+            }
         }
         finally
         {

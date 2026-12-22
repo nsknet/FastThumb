@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net6.0;net8.0;net10.0</TargetFrameworks>
+    <TargetFrameworks>net6.0;net8.0;net10.0;net11.0</TargetFrameworks>
     <!--
       .NET Framework runs on Windows only; net472 is the oldest the xunit runner supports and loads the net462 library.
       Windows on Arm: .NET Framework runs arm64 code from 4.8.1 on, and libvips comes for arm64 .NET Framework only to a

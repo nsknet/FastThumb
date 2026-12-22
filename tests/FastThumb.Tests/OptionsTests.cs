@@ -14,6 +14,7 @@ public class OptionsTests
         yield return Case("quality 101", d with { Quality = 101 });
         yield return Case("png level -1", d with { PngCompressionLevel = -1 });
         yield return Case("png level 10", d with { PngCompressionLevel = 10 });
+        yield return Case("png filter undefined", d with { PngFilter = (PngFilter)99 });
         yield return Case("format undefined", d with { Format = (ThumbnailFormat)42 });
         yield return Case("video position 1.5", d with { Video = new VideoOptions { Position = 1.5 } });
         yield return Case("video position -0.1", d with { Video = new VideoOptions { Position = -0.1 } });
@@ -25,6 +26,7 @@ public class OptionsTests
         yield return Case("max pixels 0", d with { Limits = new ResourceLimits { MaxPixels = 0 } });
         yield return Case("max input bytes 0", d with { Limits = new ResourceLimits { MaxInputBytes = 0 } });
         yield return Case("max input bytes over 2 GiB", d with { Limits = new ResourceLimits { MaxInputBytes = 3L << 30 } });
+        yield return Case("icc profile limit below 0", d with { Limits = new ResourceLimits { MaxIccProfileBytes = -1 } });
         yield return Case("limits null", d with { Limits = null! });
         yield return Case("outputs none", d with { Outputs = 0 });
         yield return Case("outputs unknown flag", d with { Outputs = (ThumbnailOutputs)16 });
@@ -83,10 +85,12 @@ public class OptionsTests
         Assert.Equal(ThumbnailFormat.Png, d.Format);
         Assert.Equal(80, d.Quality);
         Assert.Equal(3, d.PngCompressionLevel);
+        Assert.Equal(PngFilter.Auto, d.PngFilter);
         Assert.Equal(0.5, d.Video.Position);
         Assert.Equal(TimeSpan.FromSeconds(60), d.Video.Timeout);
         Assert.Equal(16384L * 16384, d.Limits.MaxPixels);
         Assert.Equal(1L << 30, d.Limits.MaxInputBytes);
+        Assert.Equal(4 << 20, d.Limits.MaxIccProfileBytes);
         Assert.Same(d, new ThumbnailGenerator().Options);
         Assert.Same(d, ThumbnailGenerator.Default.Options);
     }

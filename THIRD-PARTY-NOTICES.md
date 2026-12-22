@@ -5,11 +5,11 @@ redistributes, the third-party components listed here. Each component remains un
 
 | Component | Version | Used for | License | How it is distributed |
 |---|---|---|---|---|
-| [SkiaSharp](https://github.com/mono/SkiaSharp) | 3.119.4 | .NET bindings for Skia | MIT | NuGet dependency (`SkiaSharp`, `SkiaSharp.NativeAssets.Linux`) |
-| [Skia](https://skia.org) | as bundled in SkiaSharp 3.119.4 | Drawing pages, fonts, decoding pictures embedded in documents | BSD-3-Clause | Native library inside the SkiaSharp packages |
+| [SkiaSharp](https://github.com/mono/SkiaSharp) | 4.159.0 | .NET bindings for Skia | MIT | NuGet dependency (`SkiaSharp`, `SkiaSharp.NativeAssets.Linux`) |
+| [Skia](https://skia.org) | as bundled in SkiaSharp 4.159.0 | Drawing pages, fonts, decoding pictures embedded in documents | BSD-3-Clause | Native library inside the SkiaSharp packages |
 | [NetVips](https://github.com/kleisauke/net-vips) | 3.2.0 | .NET bindings for libvips | MIT | NuGet dependency (`NetVips`) |
-| [libvips](https://www.libvips.org) | 8.18.7 | Decoding, resizing and encoding images | LGPL-2.1-or-later | Shared library inside the `NetVips.Native` packages, loaded dynamically |
-| [PDFium](https://pdfium.googlesource.com/pdfium/) | 159.0.8152 | Rendering PDF pages | BSD-3-Clause and Apache-2.0 | Shared library inside the `bblanchon.PDFium.Win32`, `.Linux` and `.macOS` packages ([pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)) |
+| [libvips](https://www.libvips.org) | 8.18.8 | Decoding, resizing and encoding images | LGPL-2.1-or-later | Shared library inside the `NetVips.Native` packages, loaded dynamically |
+| [PDFium](https://pdfium.googlesource.com/pdfium/) | 162.0.8230 | Rendering PDF pages | BSD-3-Clause and Apache-2.0 | Shared library inside the `bblanchon.PDFium.Win32`, `.Linux` and `.macOS` packages ([pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)) |
 | thumbvideo | 1 | Taking one frame from a video | LGPL-2.1-or-later as a binary (see below); the shim source is MIT | Shared library built from this repository, shipped in the FastThumb package under `runtimes/<rid>/native/` |
 | [FFmpeg](https://ffmpeg.org) | n9.0.2 | Demuxing and decoding video (inside thumbvideo) | LGPL-2.1-or-later | Statically linked into thumbvideo |
 | [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.4 | Decoding AV1 (inside thumbvideo) | BSD-2-Clause | Statically linked into thumbvideo |
