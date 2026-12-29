@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Image conversion**: `ImageConverter.Convert` turns one image file into another. It can cut the picture out along its
+  Photoshop clipping path (keeping the transparency), lay it on a background, trim the empty border with a margin, fit it
+  into a width x height box (enlarging it if asked), pad it to a square and set the print resolution, and writes PNG,
+  JPEG, WebP, TIFF, GIF, BMP or TGA. The colour profile is kept in PNG, JPEG, WebP and TIFF. Calls are traced and
+  measured as the `convert` operation.
+
 ### Fixed
 
 - The clipping path of a picture with an EXIF orientation other than upright was applied without turning it, so

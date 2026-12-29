@@ -199,17 +199,17 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
     }
 
     /// <summary>The readers index arrays: the caller's array is used as it is when the memory is a whole one.</summary>
-    private static byte[] AsArray(ReadOnlyMemory<byte> data) =>
+    internal static byte[] AsArray(ReadOnlyMemory<byte> data) =>
         System.Runtime.InteropServices.MemoryMarshal.TryGetArray(data, out var segment)
             && segment.Offset == 0 && segment.Count == segment.Array!.Length ? segment.Array : data.ToArray();
 
-    private static string? Extension(string? fileName) =>
+    internal static string? Extension(string? fileName) =>
         string.IsNullOrEmpty(fileName) ? null : fileName.StartsWith('.') ? fileName : Path.GetExtension(fileName);
 
     /// <summary>
     /// Runs one call with its cancellation in scope, the public exception types at the boundary, and a trace and metrics.
     /// </summary>
-    private static T Run<T>(string operation, long? inputBytes, Func<T> work, CancellationToken cancellationToken, TimeSpan? timeout) where T : class
+    internal static T Run<T>(string operation, long? inputBytes, Func<T> work, CancellationToken cancellationToken, TimeSpan? timeout) where T : class
     {
         cancellationToken.ThrowIfCancellationRequested();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();

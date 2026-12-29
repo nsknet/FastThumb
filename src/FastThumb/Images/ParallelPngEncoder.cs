@@ -145,9 +145,10 @@ internal static unsafe class ParallelPngEncoder
     }
 #endif
 
-    public static byte[] Encode(PixelBuffer picture, int level, PngFilter filter, bool parallel)
+    /// <summary>The PNG as an array; <paramref name="dpi"/> is written as its resolution (pHYs) when given.</summary>
+    public static byte[] Encode(PixelBuffer picture, int level, PngFilter filter, bool parallel, double? dpi = null)
     {
-        using var prepared = Prepare(picture, level, filter, parallel);
+        using var prepared = Prepare(picture, level, filter, parallel, dpi);
         var outBuf = GC.AllocateUninitializedArray<byte>(prepared.TotalLength);
         prepared.WriteToSpan(outBuf);
         return outBuf;
@@ -255,7 +256,7 @@ internal static unsafe class ParallelPngEncoder
         }
     }
 
-    private static PreparedPng Prepare(PixelBuffer picture, int level, PngFilter filter, bool parallel)
+    private static PreparedPng Prepare(PixelBuffer picture, int level, PngFilter filter, bool parallel, double? dpi = null)
     {
         Guard.Check();
         var effectiveFilter = level == 0 ? PngFilter.None : filter;
@@ -271,7 +272,7 @@ internal static unsafe class ParallelPngEncoder
         var height = picture.Height;
         var rowBytes = picture.RowBytes;
         var rawBytes = (long)(rowBytes + 1) * height;
-        var head = BuildHeader(width, height, colorType, picture.IccProfile);
+        var head = BuildHeader(width, height, colorType, picture.IccProfile, dpi);
 
         var maxStripes = Math.Clamp(Environment.ProcessorCount, 2, 16);
         int stripeCount;
@@ -575,7 +576,7 @@ internal static unsafe class ParallelPngEncoder
             dst[i] = (byte)(cur[i] - prev[i]);
     }
 
-    private static byte[] BuildHeader(int width, int height, byte colorType, byte[]? icc)
+    private static byte[] BuildHeader(int width, int height, byte colorType, byte[]? icc, double? dpi)
     {
         using var ms = new MemoryStream(64 + (icc != null ? icc.Length / 2 + 32 : 0));
         ms.Write([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -592,6 +593,16 @@ internal static unsafe class ParallelPngEncoder
         {
             var payload = CompressIccp(icc);
             WriteChunk(ms, "iCCP"u8, payload);
+        }
+
+        if (dpi is { } resolution)
+        {
+            Span<byte> phys = stackalloc byte[9];
+            var pixelsAMetre = (uint)Math.Round(resolution / 0.0254);
+            BinaryPrimitives.WriteUInt32BigEndian(phys, pixelsAMetre);
+            BinaryPrimitives.WriteUInt32BigEndian(phys[4..], pixelsAMetre);
+            phys[8] = 1;
+            WriteChunk(ms, "pHYs"u8, phys);
         }
 
         return ms.ToArray();

@@ -27,7 +27,12 @@ internal static class Telemetry
 
     public static Activity? Start(string operation, long? inputBytes)
     {
-        var activity = Source.StartActivity(operation == "generate" ? "FastThumb.Generate" : "FastThumb.Inspect");
+        var activity = Source.StartActivity(operation switch
+        {
+            "generate" => "FastThumb.Generate",
+            "convert" => "FastThumb.Convert",
+            _ => "FastThumb.Inspect",
+        });
         if (inputBytes is { } bytes)
         {
             activity?.SetTag("fastthumb.input.size", bytes);
@@ -43,6 +48,7 @@ internal static class Telemetry
             ThumbnailResult r => (r.Format, r.PageCount),
             OwnedThumbnailResult o => (o.Format, o.PageCount),
             DocumentInfo i => (i.Format, i.PageCount ?? 0),
+            ConvertedImage => (DocumentFormat.Image, 1),
             _ => (DocumentFormat.Unknown, 0),
         };
         var operationTag = new KeyValuePair<string, object?>("fastthumb.operation", operation);
@@ -69,6 +75,13 @@ internal static class Telemetry
             imageCount = owned.Images.Count;
             pdf = owned.PreviewPdf?.Length ?? 0;
             timings = owned.Timings;
+        }
+        else if (result is ConvertedImage converted)
+        {
+            images = converted.Data.Length;
+            imageCount = 1;
+            pdf = 0;
+            timings = new(TimeSpan.Zero, TimeSpan.Zero, Stopwatch.GetElapsedTime(started));
         }
         else return;
 

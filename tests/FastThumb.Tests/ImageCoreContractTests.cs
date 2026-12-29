@@ -77,12 +77,14 @@ public class ImageCoreContractTests
                 {
                     var limits = new ResourceLimits { Timeout = TimeSpan.FromMilliseconds(milliseconds) };
                     var generator = new ThumbnailGenerator(ThumbnailOptions.Default with { Outputs = ThumbnailOutputs.Images, Sizes = [1000, 700, 300, 250], EncodeInParallel = parallel, Limits = limits });
+                    var convert = new ImageConvertOptions { Trim = new TrimOptions { Margin = 9 }, MaxWidth = 900, PadToSquare = true, EncodeInParallel = parallel, Limits = limits };
                     var calls = new (string Name, Action Call)[]
                     {
                         ("Generate", () => generator.Generate(file, name)),
                         ("GenerateOwned", () => generator.GenerateOwned(file, name).Dispose()),
                         ("ClipOnBackground", () => ClippingPath.ClipOnBackground(file, name, encodeInParallel: parallel, limits: limits)),
                         ("ClipOnBackgroundToStream", () => ClippingPath.ClipOnBackgroundToStream(file, new MemoryStream(), name, encodeInParallel: parallel, limits: limits)),
+                        ("Convert", () => ImageConverter.Convert(file, name, convert)),
                     };
                     foreach (var (callName, call) in calls)
                     {
@@ -124,6 +126,9 @@ public class ImageCoreContractTests
             () => ClippingPath.ClipOnBackground(good, "good.png", pngCompressionLevel: 99),
             () => ClippingPath.ClipOnBackgroundToStream(good, new ThrowingStream(0), "good.png"),
             () => ClippingPath.ClipOnBackgroundToStream(good, new ThrowingStream(20), "good.png"),
+            () => ImageConverter.Convert(bad, "bad.png"),
+            () => ImageConverter.Convert(good, "good.png", new ImageConvertOptions { Limits = tight }),
+            () => ImageConverter.Convert(good, "good.png", cancellationToken: cancelled.Token),
         };
         for (var i = 0; i < actions.Length; i++)
         {

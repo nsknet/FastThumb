@@ -57,6 +57,10 @@ internal static unsafe class SimdResizer
     public static PixelBuffer Resize(PixelBuffer source, int dstWidth, int dstHeight, bool parallel) =>
         Run(source, Math.Max(1, dstWidth), Math.Max(1, dstHeight), 0, 0, source.Width, source.Height, parallel);
 
+    /// <summary>Resizes a part of the image, given in whole pixels, to <paramref name="dstWidth"/> x <paramref name="dstHeight"/>.</summary>
+    public static PixelBuffer ResizePart(PixelBuffer source, int left, int top, int width, int height, int dstWidth, int dstHeight, bool parallel) =>
+        Run(source, dstWidth, dstHeight, left, top, width, height, parallel);
+
     /// <summary>Fits the image inside <paramref name="size"/> x <paramref name="size"/> without enlarging.</summary>
     public static PixelBuffer FitDown(PixelBuffer source, int size, bool parallel)
     {
