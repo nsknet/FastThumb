@@ -5,7 +5,7 @@ FastThumb's readers, layout and PDF writer are managed code. Four native librari
 | Library | Version | Job | Comes from | License |
 |---|---|---|---|---|
 | Skia (through SkiaSharp) | SkiaSharp 4.159.0 | Draws pages, resolves and measures fonts, decodes pictures embedded in documents, decodes BMP and ICO files | NuGet: `SkiaSharp`, `SkiaSharp.NativeAssets.Linux` | BSD-3-Clause (SkiaSharp: MIT) |
-| PDFium | 162.0.8230 | Renders PDF pages | NuGet: `bblanchon.PDFium.Win32`, `bblanchon.PDFium.Linux`, `bblanchon.PDFium.macOS` | BSD-3-Clause / Apache-2.0 |
+| PDFium | 162.0.8230 | Renders PDF pages | NuGet: `bblanchon.PDFium.Win32`, `bblanchon.PDFium.Linux` | BSD-3-Clause / Apache-2.0 |
 | libvips (through NetVips) | NetVips 3.2.0, libvips 8.18.8 | Decodes image files, resizes, encodes PNG, WebP and JPEG | NuGet: `NetVips`, `NetVips.Native` | LGPL-2.1-or-later (NetVips: MIT), loaded dynamically |
 | thumbvideo | FFmpeg n9.0.2, dav1d 1.5.4 | Takes one frame from a video | Built from [native/thumbvideo](../native/thumbvideo) in this repository | LGPL-2.1-or-later as a binary |
 
@@ -29,14 +29,13 @@ pdfium     renders a page: yes
 |---|---|---|
 | `win-x86`, `win-x64`, `win-arm64` | `thumbvideo.dll` | Depends only on the Universal C Runtime, `KERNEL32.dll` and `bcrypt.dll`. `win-x86` serves 32-bit .NET Framework processes. |
 | `linux-x64`, `linux-arm64` | `libthumbvideo.so` | glibc 2.17 or later (the other native packages may require a newer glibc, see [linux.md](linux.md)) |
-| `osx-x64`, `osx-arm64` | `libthumbvideo.dylib` | macOS 11 or later |
 
 musl-based distributions (Alpine) are not supported.
 
 ## How thumbvideo is found
 
 The library lives at `runtimes/<rid>/native/` next to the application; the FastThumb NuGet package carries it at
-that path for all seven runtime identifiers. At run time, `Video/VideoFrame.cs` looks for
+that path for all five runtime identifiers. At run time, `Video/VideoFrame.cs` looks for
 `runtimes/<os>-<arch>/native/<file>` under the application base directory, then for the file directly in the
 application base directory, and otherwise falls back to the default native library probing of .NET.
 
@@ -54,7 +53,7 @@ Because the binary is LGPL-licensed, you may replace it with your own build: put
 
 The built libraries are **not committed**: `src/FastThumb/runtimes/` is git-ignored.
 
-- **CI**: the workflow [.github/workflows/native.yml](../.github/workflows/native.yml) cross-compiles all six
+- **CI**: the workflow [.github/workflows/native.yml](../.github/workflows/native.yml) cross-compiles all five
   runtime identifiers with zig 0.17.1 on one Ubuntu runner and uploads each as an artifact named `thumbvideo-<rid>`.
   The result is cached by the hash of `native/thumbvideo/**`, so the native code is rebuilt only when it changes.
   The other jobs download the artifacts and run [eng/place-natives.sh](../eng/place-natives.sh), which copies them
@@ -64,14 +63,14 @@ The built libraries are **not committed**: `src/FastThumb/runtimes/` is git-igno
 
 ## Building thumbvideo
 
-One toolchain builds every target: `zig cc`. Any target can be cross-compiled from any host (Linux, macOS, or
+One toolchain builds every target: `zig cc`. Any target can be cross-compiled from any host (Linux, or
 Windows with Git Bash).
 
 ```bash
 sh native/thumbvideo/build.sh <rid>
 ```
 
-`<rid>` is one of `win-x86`, `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`. The output is written
+`<rid>` is one of `win-x86`, `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`. The output is written
 to `src/FastThumb/runtimes/<rid>/native/`.
 
 ### Tools
@@ -99,8 +98,6 @@ and install zig from <https://ziglang.org/download/> (unpack it and add the fold
 On Windows, with Git for Windows and Python installed, the tools can be installed without administrator rights, for
 example with scoop (`scoop install zig make nasm`) and `pip install meson ninja` in a virtual environment. Run the
 build from Git Bash.
-
-On macOS: `brew install zig make nasm meson ninja`.
 
 ### What the script does
 
@@ -133,11 +130,10 @@ takes a few minutes per target.
   network, devices or hardware acceleration. `--enable-small` and section garbage collection keep the library at
   about 8 MB.
 - **SIMD**: the x64 targets use nasm; the arm64 targets use the assembler built into zig.
-- **Hardening**: the Linux targets are built with `-fstack-protector-strong -D_FORTIFY_SOURCE=2`, the macOS targets
-  with `-fstack-protector-strong`. zig ignores both flags for the Windows (mingw) targets.
-- **Symbols**: only the three `tv_*` functions are exported (`exports.map` on Linux, `exports.txt` on macOS, hidden
+- **Hardening**: the Linux targets are built with `-fstack-protector-strong -D_FORTIFY_SOURCE=2`. zig ignores both flags for the Windows (mingw) targets.
+- **Symbols**: only the three `tv_*` functions are exported (`exports.map` on Linux, hidden
   visibility plus `dllexport` on Windows), so the FFmpeg inside cannot clash with another libav in the same process.
-- **glibc 2.17** is the link target on Linux (`*-linux-gnu.2.17`), **macOS 11** on macOS.
+- **glibc 2.17** is the link target on Linux (`*-linux-gnu.2.17`).
 
 The list of containers and codecs, the C interface, and the reasons for the less obvious parts of the script are in
 [native/thumbvideo/README.md](../native/thumbvideo/README.md).
@@ -155,8 +151,8 @@ dotnet test FastThumb.slnx -c Release
 ## Continuous integration and releases
 
 - [ci.yml](../.github/workflows/ci.yml): a formatting check (`dotnet format --verify-no-changes`); the native build;
-  build and tests on `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025`, `windows-11-arm`, `macos-15` and
-  `macos-15-intel` (x64 and arm64 on each platform), for every target framework of the tests (`net6.0`, `net8.0`,
+  build and tests on `ubuntu-24.04`, `ubuntu-24.04-arm`, `windows-2025` and `windows-11-arm`
+  (x64 and arm64 on each platform), for every target framework of the tests (`net6.0`, `net8.0`,
   `net10.0`, `net11.0`, and `net472` on Windows, `net481` arm64 on Windows on Arm); a package job that packs both packages, checks the package
   layout with [eng/check-package.sh](../eng/check-package.sh) and installs them into a fresh application and tool
   with [eng/smoke/run.sh](../eng/smoke/run.sh); and a Docker job that builds the image and runs `fastthumb info` in

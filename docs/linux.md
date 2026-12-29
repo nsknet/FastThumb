@@ -1,6 +1,6 @@
 # Linux, fonts and containers
 
-FastThumb runs on Linux x64 and arm64 with the same managed code as on Windows and macOS. This page covers what a
+FastThumb runs on Linux x64 and arm64 with the same managed code as on Windows. This page covers what a
 Linux machine or container needs, how fonts are chosen, and what to expect when the same document is rendered on
 different platforms.
 

@@ -64,8 +64,7 @@ internal static unsafe partial class VideoFrame
     private static nint Resolve(string name, System.Reflection.Assembly assembly, DllImportSearchPath? path)
     {
         if (name != Library) return 0;
-        var (system, file) = OperatingSystem.IsWindows() ? ("win", "thumbvideo.dll")
-            : OperatingSystem.IsMacOS() ? ("osx", "libthumbvideo.dylib") : ("linux", "libthumbvideo.so");
+        var (system, file) = OperatingSystem.IsWindows() ? ("win", "thumbvideo.dll") : ("linux", "libthumbvideo.so");
         var rid = $"{system}-{RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant()}";
         foreach (var candidate in new[] { Path.Combine(AppContext.BaseDirectory, "runtimes", rid, "native", file), Path.Combine(AppContext.BaseDirectory, file) })
             if (File.Exists(candidate) && NativeLibrary.TryLoad(candidate, out var handle)) return handle;

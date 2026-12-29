@@ -7,9 +7,16 @@
     <PackageVersion Include="SkiaSharp.NativeAssets.Linux" Version="4.159.0" />
     <PackageVersion Include="NetVips" Version="3.2.0" />
     <PackageVersion Include="NetVips.Native" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.win-x86" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.win-x64" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.win-arm64" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.linux-x64" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.linux-arm64" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.linux-arm" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.linux-musl-x64" Version="8.18.8" />
+    <PackageVersion Include="NetVips.Native.linux-musl-arm64" Version="8.18.8" />
     <PackageVersion Include="bblanchon.PDFium.Win32" Version="162.0.8230" />
     <PackageVersion Include="bblanchon.PDFium.Linux" Version="162.0.8230" />
-    <PackageVersion Include="bblanchon.PDFium.macOS" Version="162.0.8230" />
     <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.404" />
     <PackageVersion Include="MinVer" Version="7.0.0" />
     <PackageVersion Include="Polyfill" Version="11.4.5" />

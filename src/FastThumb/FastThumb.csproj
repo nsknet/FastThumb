@@ -10,7 +10,7 @@
     <NoWarn>$(NoWarn);CA1416;CS1573</NoWarn>
 
     <PackageId>FastThumb</PackageId>
-    <Description>Fast, in-process thumbnails and preview PDFs for office documents, spreadsheets, presentations, PDF, e-books, images and video. No Office, no LibreOffice, no external processes. Windows, Linux and macOS.</Description>
+    <Description>Fast, in-process thumbnails and preview PDFs for office documents, spreadsheets, presentations, PDF, e-books, images and video. No Office, no LibreOffice, no external processes. Windows and Linux.</Description>
     <PackageTags>thumbnail;preview;document;pdf;docx;xlsx;pptx;image;psd;raw;jpeg2000;video;render</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <!-- ArgumentNullException.ThrowIfNull and ArgumentException.ThrowIfNullOrEmpty for net462 and net6.0 -->
@@ -54,15 +54,28 @@
     <PackageReference Include="SkiaSharp" />
     <PackageReference Include="SkiaSharp.NativeAssets.Linux" />
     <PackageReference Include="NetVips" />
-    <PackageReference Include="NetVips.Native" />
     <PackageReference Include="bblanchon.PDFium.Win32" />
     <PackageReference Include="bblanchon.PDFium.Linux" />
-    <PackageReference Include="bblanchon.PDFium.macOS" />
     <PackageReference Include="Microsoft.SourceLink.GitHub" PrivateAssets="all" />
     <PackageReference Include="MinVer" PrivateAssets="all" />
     <!-- source-only back-ports of newer BCL members for net462 and net6.0; adds no runtime dependency -->
     <PackageReference Include="Polyfill" PrivateAssets="all" />
     <Using Include="Polyfills" />
+  </ItemGroup>
+
+  <!-- libvips: the NetVips.Native package also brings the macOS builds on .NET, so its Windows and Linux parts are named one by one -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net462'">
+    <PackageReference Include="NetVips.Native" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' != 'net462'">
+    <PackageReference Include="NetVips.Native.win-x86" />
+    <PackageReference Include="NetVips.Native.win-x64" />
+    <PackageReference Include="NetVips.Native.win-arm64" />
+    <PackageReference Include="NetVips.Native.linux-x64" />
+    <PackageReference Include="NetVips.Native.linux-arm64" />
+    <PackageReference Include="NetVips.Native.linux-arm" />
+    <PackageReference Include="NetVips.Native.linux-musl-x64" />
+    <PackageReference Include="NetVips.Native.linux-musl-arm64" />
   </ItemGroup>
 
   <!--

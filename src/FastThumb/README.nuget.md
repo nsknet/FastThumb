@@ -3,7 +3,7 @@
 [![NuGet](https://img.shields.io/nuget/v/FastThumb.svg)](https://www.nuget.org/packages/FastThumb)
 [![License: MIT](https://img.shields.io/badge/license-MIT-brightgreen.svg)](https://github.com/nsknet/FastThumb/blob/main/LICENSE)
 ![.NET Framework 4.6.2+ | .NET 6+](https://img.shields.io/badge/.NET-Framework%204.6.2%2B%20%7C%206%2B-512BD4.svg)
-![Windows | Linux | macOS](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-0ea5e9.svg)
+![Windows | Linux](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-0ea5e9.svg)
 
 **Thumbnails for 40+ file formats with one method call.** Office documents, spreadsheets, presentations, PDF, e-books,
 images and videos become thumbnail images and, for paginated documents, a preview PDF of every page. Everything runs
@@ -79,7 +79,7 @@ var print = ImageConverter.Convert(data, "photo.psd", new ImageConvertOptions { 
 
 ## Platforms
 
-Windows, Linux (glibc) and macOS, x64 and arm64, plus 32-bit Windows; the native libraries for all of them are in the
+Windows and Linux (glibc), x64 and arm64, plus 32-bit Windows; the native libraries for all of them are in the
 package. Linux needs fontconfig and fonts: see [docs/linux.md](https://github.com/nsknet/FastThumb/blob/main/docs/linux.md).
 
 Target frameworks: `net11.0`, `net10.0`, `net8.0`, `net6.0` (.NET 6 and 7) and `net462` (.NET Framework 4.6.2 to 4.8.1, Windows).

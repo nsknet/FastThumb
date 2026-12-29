@@ -36,6 +36,7 @@ public static class ImageConverter
     /// The input or the result exceeds a limit, or the result is larger than the format can hold.
     /// </exception>
     /// <exception cref="TimeoutException">The call took longer than <see cref="ResourceLimits.Timeout"/>.</exception>
+    /// <exception cref="PlatformNotSupportedException">The system is neither Windows nor Linux.</exception>
     public static ConvertedImage Convert(
         ReadOnlyMemory<byte> data, string? fileName = null, ImageConvertOptions? options = null, CancellationToken cancellationToken = default)
     {

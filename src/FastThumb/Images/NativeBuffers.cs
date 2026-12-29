@@ -111,12 +111,11 @@ internal static unsafe class NativeBuffers
     }
 
     private static readonly bool s_windows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
-    private static readonly bool s_mac = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
 
     private static void* Map(nuint bytes)
     {
         if (s_windows) return (void*)VirtualAlloc(IntPtr.Zero, bytes, 0x3000, 4);                      // MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
-        var mapped = mmap(IntPtr.Zero, bytes, 3, s_mac ? 0x1002 : 0x22, -1, IntPtr.Zero);              // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON
+        var mapped = mmap(IntPtr.Zero, bytes, 3, 0x22, -1, IntPtr.Zero);                                // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON
         return mapped == new IntPtr(-1) ? null : (void*)mapped;
     }
 

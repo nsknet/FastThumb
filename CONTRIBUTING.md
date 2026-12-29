@@ -65,7 +65,7 @@ The thumbvideo binaries are not committed (`src/FastThumb/runtimes/` is git-igno
 runtime identifiers. Locally, build the one for your platform:
 
 ```bash
-sh native/thumbvideo/build.sh linux-x64     # or win-x86, win-x64, win-arm64, linux-arm64, osx-x64, osx-arm64
+sh native/thumbvideo/build.sh linux-x64     # or win-x86, win-x64, win-arm64, linux-arm64
 ```
 
 This needs zig, make, git, meson, ninja and, for the x64 targets, nasm. Details are in

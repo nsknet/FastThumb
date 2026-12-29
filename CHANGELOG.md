@@ -15,6 +15,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   JPEG, WebP, TIFF, GIF, BMP or TGA. The colour profile is kept in PNG, JPEG, WebP and TIFF. Calls are traced and
   measured as the `convert` operation.
 
+### Removed
+
+- **macOS**: the package no longer brings the macOS builds of PDFium, libvips and thumbvideo, and is no longer built or
+  tested there. On any system other than Windows and Linux, every call throws `PlatformNotSupportedException`. An
+  application that still needs macOS stays on 1.8.0.
+
 ### Fixed
 
 - The clipping path of a picture with an EXIF orientation other than upright was applied without turning it, so
