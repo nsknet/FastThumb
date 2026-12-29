@@ -89,6 +89,8 @@ step, is in [docs/architecture.md](docs/architecture.md).
 - **PNG, WebP or JPEG output** with configurable quality and PNG compression level.
 - **Cropped tiles**: `Fit = Cover` gives exact squares (or any aspect ratio) for grids and avatars, keeping the top
   of a page or the centre of a picture.
+- **Image conversion**: `ImageConverter` cuts a picture out along its clipping path, trims, resizes, pads and writes it
+  as PNG, JPEG, WebP, TIFF, GIF, BMP or TGA.
 - **Text for search**: the plain text of every page from the same read, for full-text search or a language model.
 - **Placeholders**: a ThumbHash of about 25 bytes and the average colour, to show while the thumbnail loads.
 - **Page limit**: `MaxPages = 1` skips laying out the rest of a long document when only the thumbnail is needed.
@@ -227,6 +229,27 @@ string color = result.Placeholder.AverageColor;    // "#f4f5f6"
 
 Every option, its default and its range are listed in [docs/options.md](docs/options.md).
 
+### Convert an image
+
+`ImageConverter` turns one image file into another, for downloads, print or a web shop, where a thumbnail is not enough:
+
+```csharp
+ConvertedImage image = ImageConverter.Convert(data, "photo.psd", new ImageConvertOptions
+{
+    ApplyClippingPath = true,                    // cut out along the Photoshop clipping path, if there is one
+    Background = ImageColor.White,               // null keeps the transparency
+    Trim = new TrimOptions { Margin = 20 },      // cut the empty border, leave 20 px
+    MaxWidth = 2000,
+    MaxHeight = 2000,
+    PadToSquare = true,
+    Format = ImageFormat.Tiff,                   // Png, Jpeg, WebP, Tiff, Gif, Bmp or Tga
+    Dpi = 300,
+});
+File.WriteAllBytes("photo.tif", image.Data);     // also Width, Height, Format and Clipped
+```
+
+Every step is optional; see [docs/options.md](docs/options.md#imageconvertoptions).
+
 ### Dependency injection
 
 `IThumbnailGenerator` is the interface to inject or mock. The generator is thread-safe, so register one instance:
@@ -271,7 +294,7 @@ Other formats give the format alone. A damaged properties part leaves the proper
 
 ### Telemetry
 
-Every `Generate` and `Inspect` call is traced and measured with `System.Diagnostics`, under the name
+Every `Generate`, `Inspect` and `ImageConverter.Convert` call is traced and measured with `System.Diagnostics`, under the name
 `ThumbnailGenerator.TelemetryName` (`"FastThumb"`). Nothing is recorded while nobody listens. With OpenTelemetry:
 
 ```csharp
@@ -282,13 +305,13 @@ builder.Services.AddOpenTelemetry()
 
 | Instrument | Unit | Tags |
 |---|---|---|
-| `fastthumb.operation.duration` (histogram) | s | `fastthumb.operation` (`generate`, `inspect`), `fastthumb.format`, `error.type` on failure |
+| `fastthumb.operation.duration` (histogram) | s | `fastthumb.operation` (`generate`, `inspect`, `convert`), `fastthumb.format`, `error.type` on failure |
 | `fastthumb.input.size` (histogram) | By | `fastthumb.operation` |
 | `fastthumb.output.size` (counter) | By | `fastthumb.format`, `fastthumb.output` (`image`, `pdf`) |
 | `fastthumb.pages` (counter) | {page} | `fastthumb.operation`, `fastthumb.format` |
 
-The activities are `FastThumb.Generate` and `FastThumb.Inspect`, with the format, page count, image count, output
-size and stage durations as tags. A failure sets the status to error with the exception type, never its message.
+The activities are `FastThumb.Generate`, `FastThumb.Inspect` and `FastThumb.Convert`, with the format, page count,
+image count, output size and stage durations as tags. A failure sets the status to error with the exception type, never its message.
 Without OpenTelemetry, `dotnet-counters monitor --counters FastThumb -n <process>` shows the metrics live.
 
 ### ASP.NET Core sample
