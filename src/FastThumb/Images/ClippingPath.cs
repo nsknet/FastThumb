@@ -294,7 +294,7 @@ public static unsafe class ClippingPath
             var w = picture.Width;
             var h = picture.Height;
 
-            using var maskBitmap = RenderClipMask(array, w, h);
+            using var maskBitmap = RenderClipMask(array, w, h, orientation: picture.Orientation);
             var clipped = maskBitmap != null;
 
             var sideW = square ? Math.Max(w, h) : w;
@@ -471,12 +471,14 @@ public static unsafe class ClippingPath
     /// at a band, so an edge drawn in bands may lie a fraction of a pixel from where one call puts it; a path light
     /// enough for one call, which is every outline met so far, is drawn exactly as before.
     /// <paramref name="bandRows"/> forces bands of that many rows (tests).
+    /// <paramref name="width"/> x <paramref name="height"/> is the upright picture; the path is stored for the picture as
+    /// the file holds it, and <paramref name="orientation"/> (EXIF, 1 to 8) turns it the way the picture was turned.
     /// </remarks>
-    internal static SKBitmap? RenderClipMask(byte[] file, int width, int height, int bandRows = 0)
+    internal static SKBitmap? RenderClipMask(byte[] file, int width, int height, int bandRows = 0, int orientation = 1)
     {
         var pathData = ExtractClippingPathBytes(file);
         if (pathData.IsEmpty) return null;
-        using var path = BuildPath(pathData, width, height, out var segments, out var segmentRows);
+        using var path = BuildPath(pathData, width, height, orientation, out var segments, out var segmentRows);
         if (path == null) return null;
 
         var spansARow = Math.Min(segments, width);
@@ -677,7 +679,7 @@ public static unsafe class ClippingPath
     /// The path, with the number of its segments and the number of rows they cross, summed (a segment within one row
     /// counts as one): what <see cref="RenderClipMask"/> estimates the rasterizer's work from.
     /// </summary>
-    private static SKPath? BuildPath(ReadOnlySpan<byte> data, double width, double height, out int segments, out long segmentRows)
+    private static SKPath? BuildPath(ReadOnlySpan<byte> data, double width, double height, int orientation, out int segments, out long segmentRows)
     {
         segments = 0;
         segmentRows = 0;
@@ -689,10 +691,24 @@ public static unsafe class ClippingPath
         var minY = (float)(-4.0 * height);
         var maxY = (float)(5.0 * height);
 
-        float ClampCoord(int rawFixed, double scale, float lo, float hi)
+        // orientations 5 to 8 swap the axes; the axis that then runs the other way is counted from its far end
+        var swap = orientation is >= 5 and <= 8;
+        var flipX = orientation is 2 or 3 or 6 or 7;
+        var flipY = orientation is 3 or 4 or 7 or 8;
+
+        static float ClampCoord(int rawFixed, bool flip, double scale, float lo, float hi)
         {
-            var v = (float)(rawFixed / Fixed824 * scale);
+            var part = rawFixed / Fixed824;
+            var v = (float)((flip ? 1 - part : part) * scale);
             return !float.IsNaN(v) && !float.IsInfinity(v) ? Math.Clamp(v, lo, hi) : 0f;
+        }
+
+        // a point is stored as (y, x)
+        (float X, float Y) Point(ReadOnlySpan<byte> stored)
+        {
+            var first = BinaryPrimitives.ReadInt32BigEndian(stored);
+            var second = BinaryPrimitives.ReadInt32BigEndian(stored[4..]);
+            return (ClampCoord(swap ? first : second, flipX, width, minX, maxX), ClampCoord(swap ? second : first, flipY, height, minY, maxY));
         }
 
         for (var r = 0; r < count; r++)
@@ -708,12 +724,9 @@ public static unsafe class ClippingPath
                 case 1 or 2 or 4 or 5:
                     if (subpaths.Count > 0)
                     {
-                        var py = ClampCoord(BinaryPrimitives.ReadInt32BigEndian(data.Slice(o + 2)), height, minY, maxY);
-                        var px = ClampCoord(BinaryPrimitives.ReadInt32BigEndian(data.Slice(o + 6)), width, minX, maxX);
-                        var ay = ClampCoord(BinaryPrimitives.ReadInt32BigEndian(data.Slice(o + 10)), height, minY, maxY);
-                        var ax = ClampCoord(BinaryPrimitives.ReadInt32BigEndian(data.Slice(o + 14)), width, minX, maxX);
-                        var ly = ClampCoord(BinaryPrimitives.ReadInt32BigEndian(data.Slice(o + 18)), height, minY, maxY);
-                        var lx = ClampCoord(BinaryPrimitives.ReadInt32BigEndian(data.Slice(o + 22)), width, minX, maxX);
+                        var (px, py) = Point(data.Slice(o + 2));
+                        var (ax, ay) = Point(data.Slice(o + 10));
+                        var (lx, ly) = Point(data.Slice(o + 18));
                         subpaths[^1].Knots.Add((px, py, ax, ay, lx, ly));
                     }
                     break;

@@ -108,7 +108,8 @@ decoded by libvips (BMP by Skia) like any other image.
 | DICOM | `.dcm`, `.dicom` | Part 10 files (with the "DICM" preamble). The first frame: uncompressed (implicit or explicit VR, little or big endian), RLE Lossless, JPEG baseline/extended and JPEG 2000. Monochrome images go through the modality rescale and the file's first window (else the frame's own range) to 8 bits; MONOCHROME1 is inverted; RGB and YBR_FULL are shown in colour. JPEG lossless, JPEG-LS, palette colour and deflated data sets fail with `UnsupportedFormatException` |
 | JPEG 2000 | `.jp2`, `.j2k`, `.j2c`, `.jpf`, `.jpx` | JP2 files and raw codestreams, Part 1: both wavelets, every progression order, quality layers, tiles, precincts, subsampled components, sYCC, alpha. Decoded at the smallest resolution the requested sizes need, so a thumbnail of a large picture skips most of the work; with `IncludeFullSize` the whole picture is decoded. A picture larger than `MaxPixels` is decoded at a reduced resolution that fits instead of being refused. Progression order changes (POC) and packed packet headers (PPM, PPT) are read. Palette images fail with `UnsupportedFormatException` |
 
-All image formats report `DocumentFormat.Image`.
+All image formats report `DocumentFormat.Image`. `ImageConverter` reads the same ones; what it writes is listed in
+[options.md](options.md#imageconvertoptions).
 
 ## Video
 

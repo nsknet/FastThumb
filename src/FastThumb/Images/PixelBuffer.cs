@@ -30,6 +30,12 @@ internal sealed unsafe class PixelBuffer : IDisposable
     public int ByteLength { get; private set; }
     public byte[]? IccProfile { get; set; }
 
+    /// <summary>
+    /// The EXIF orientation (1 to 8) that was applied to make the picture upright; 1 when it was stored that way. What a file
+    /// says in coordinates of its stored pixels, such as a clipping path, has to be turned the same way.
+    /// </summary>
+    public int Orientation { get; set; } = 1;
+
     public int RowBytes => Width * Bands;
     public int LongSide => Math.Max(Width, Height);
     public bool HasAlpha => Bands is 2 or 4;
@@ -268,6 +274,7 @@ internal sealed unsafe class PixelBuffer : IDisposable
         var dw = swap ? h : w;
         var dh = swap ? w : h;
         var dst = Allocate(dw, dh, b, IccProfile);
+        dst.Orientation = orientation;
         var srcPtr = Pointer;
         var dstPtr = dst.Pointer;
 

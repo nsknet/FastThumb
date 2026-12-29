@@ -141,6 +141,13 @@ Formats the bundled libvips and Skia cannot read are tried first, in `Images/Man
 Each checks the declared size against `MaxPixels` before allocating pixels, and reports a damaged file as
 `InvalidDocumentException`.
 
+`Images/ImageConversion.cs` is the pipeline of `ImageConverter`: the same decoders, then the clipping path and the
+background composed in one pass, the border searched (on a small copy first when the picture is large), and the size of
+the margin, the picture and the padding worked out before anything is resampled, so the picture is resampled once.
+`Images/ImageEncoders.cs` writes BMP and TGA itself, PNG with the parallel encoder and the rest with libvips. A clipping
+path is stored for the pixels as the file holds them, so it is turned by the same EXIF orientation as the picture
+(`PixelBuffer.Orientation`).
+
 ## 8. Video input
 
 `Video/VideoFrame.cs` calls the `thumbvideo` native library (see [native.md](native.md) and

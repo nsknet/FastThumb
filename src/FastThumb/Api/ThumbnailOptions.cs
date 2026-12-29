@@ -128,6 +128,17 @@ public sealed record ResourceLimits
     /// are a few kilobytes. 0 keeps none. Default 4 MiB.
     /// </summary>
     public int MaxIccProfileBytes { get; init; } = 4 << 20;
+
+    /// <summary>Throws <see cref="ArgumentException"/> for the options they are the limits of.</summary>
+    internal void Validate()
+    {
+        const string name = nameof(ThumbnailOptions.Limits);
+        if (MaxPixels < 1) throw new ArgumentException("MaxPixels must be positive.", name);
+        if (MaxInputBytes is < 1 or > int.MaxValue) throw new ArgumentException("MaxInputBytes must be between 1 byte and 2 GiB.", name);
+        if (MaxIccProfileBytes < 0) throw new ArgumentException("MaxIccProfileBytes must not be negative (0 keeps no profile).", name);
+        if (Timeout is { } timeout && (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue))
+            throw new ArgumentException("Timeout must be positive (at most about 24 days), or null for none.", name);
+    }
 }
 
 /// <summary>
@@ -243,11 +254,7 @@ public sealed record ThumbnailOptions
         // zero or negative would mean no deadline at all in the native decoder
         if (Video.Timeout <= TimeSpan.Zero || Video.Timeout.TotalMilliseconds > int.MaxValue)
             throw new ArgumentException("Video timeout must be positive (at most about 24 days).", nameof(Video));
-        if (Limits.MaxPixels < 1) throw new ArgumentException("MaxPixels must be positive.", nameof(Limits));
-        if (Limits.MaxInputBytes is < 1 or > int.MaxValue) throw new ArgumentException("MaxInputBytes must be between 1 byte and 2 GiB.", nameof(Limits));
-        if (Limits.MaxIccProfileBytes < 0) throw new ArgumentException("MaxIccProfileBytes must not be negative (0 keeps no profile).", nameof(Limits));
-        if (Limits.Timeout is { } timeout && (timeout <= TimeSpan.Zero || timeout.TotalMilliseconds > int.MaxValue))
-            throw new ArgumentException("Timeout must be positive (at most about 24 days), or null for none.", nameof(Limits));
+        Limits.Validate();
     }
 }
 

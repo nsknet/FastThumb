@@ -34,6 +34,27 @@ internal static class ImageFiles
     public static byte[] WebP(int width = 320, int height = 200) { using var image = Picture(width, height); return image.WriteToBuffer(".webp"); }
 
     /// <summary>
+    /// Red (200, 0, 0) in the top left quarter and green (0, 200, 0) elsewhere, with a Photoshop clipping path around the red
+    /// part and the given EXIF orientation. Path and colours are those of the stored pixels.
+    /// </summary>
+    public static byte[] ClippedJpeg(int width, int height, int orientation = 1)
+    {
+        FastThumb.Images.VipsInit.Ensure();
+        var pixels = new byte[width * height * 3];
+        for (var i = 0; i < width * height; i++) pixels[i * 3 + (i % width < width / 2 && i / width < height / 2 ? 0 : 1)] = 200;
+        using var image = Image.NewFromMemory(pixels, width, height, 3, Enums.BandFormat.Uchar);
+        using var tagged = image.Mutate(m => m.Set(GValue.GIntType, "orientation", orientation));
+        return CraftedImages.JpegWithResources(tagged.JpegsaveBuffer(q: 100, subsampleMode: Enums.ForeignSubsample.Off), TopLeftPath());
+    }
+
+    /// <summary>The Photoshop image resources of a clipping path around the top left quarter.</summary>
+    public static byte[] TopLeftPath()
+    {
+        var path = CraftedImages.PathData([(0, 0), (0.5, 0), (0.5, 0.5), (0, 0.5)]);
+        return [.. CraftedImages.Resource(2000, "Path 1", path), .. CraftedImages.Resource(2999, "", [6, .. "Path 1"u8, 0, 0])];
+    }
+
+    /// <summary>
     /// A valid PNG signature + IHDR declaring <paramref name="width"/> x <paramref name="height"/> RGB pixels (correct CRCs),
     /// followed by a tiny IDAT and IEND: a few dozen bytes claiming an enormous picture.
     /// </summary>

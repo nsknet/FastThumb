@@ -70,6 +70,13 @@ var options = ThumbnailOptions.Default with
 var result = new ThumbnailGenerator(options).GenerateFromFile("report.docx");
 ```
 
+One image file can also be turned into another, cut out along its clipping path, trimmed, resized and padded, as PNG,
+JPEG, WebP, TIFF, GIF, BMP or TGA:
+
+```csharp
+var print = ImageConverter.Convert(data, "photo.psd", new ImageConvertOptions { ApplyClippingPath = true, MaxWidth = 2000, Format = ImageFormat.Tiff, Dpi = 300 });
+```
+
 ## Platforms
 
 Windows, Linux (glibc) and macOS, x64 and arm64, plus 32-bit Windows; the native libraries for all of them are in the

@@ -207,13 +207,64 @@ Notes:
 - A damaged file that keeps the decoder busy fails with `TimeoutException` once `Timeout` has elapsed. Zero or a
   negative value is rejected, because it would mean no deadline at all.
 
+## ImageConvertOptions
+
+Options of `ImageConverter.Convert`. The steps always run in this order, whatever the order they are set in: clipping
+path, background, trim, resize, pad, encode. The picture is decoded once and resampled at most once.
+
+| Property | Type | Default | Range | Meaning |
+|---|---|---|---|---|
+| `ApplyClippingPath` | `bool` | `false` | | Cut the picture out along its Photoshop clipping path (TIFF, JPEG, PSD). |
+| `Background` | `ImageColor?` | `null` | | Colour laid under the transparent parts; `null` keeps them transparent. |
+| `Trim` | `TrimOptions?` | `null` | | Cut the empty border. |
+| `MaxWidth`, `MaxHeight` | `int?` | `null` | 1 to 65500, or `null` | Box the picture is fitted into, aspect ratio kept. |
+| `AllowEnlarge` | `bool` | `false` | | Enlarge a smaller picture until it touches the box. |
+| `PadToSquare` | `bool` | `false` | | Centre the picture on a square as large as its longer side. |
+| `PadColor` | `ImageColor?` | `null` | | Colour of the padding; `null` is `Background` and, without one, transparent. |
+| `Format` | `ImageFormat` | `Png` | `Png`, `Jpeg`, `WebP`, `Tiff`, `Gif`, `Bmp`, `Tga` | What to write. |
+| `Quality` | `int` | 80 | 1 to 100 | JPEG and WebP quality. |
+| `PngCompressionLevel` | `int` | 3 | 0 to 9 | zlib level for PNG. |
+| `Dpi` | `double` | 72 | 1 to 9600 | Print resolution written into the file; the pixels do not change. |
+| `EncodeInParallel` | `bool` | `true` | | Use several threads for one picture. |
+| `Limits` | `ResourceLimits` | `ResourceLimits.Default` | not null | Limits applied to untrusted input; `MaxPixels` also bounds the result. |
+
+`TrimOptions`:
+
+| Property | Type | Default | Range | Meaning |
+|---|---|---|---|---|
+| `Color` | `ImageColor?` | `null` | | Colour of the border; `null` is `Background` and, without one, the colour of the top left pixel. |
+| `Tolerance` | `double` | 0.08 | 0 to 1 | How far a channel may be from that colour and still be border. |
+| `Margin` | `int` | 0 | 0 to 65500 | Border left on every side, in pixels of the source, filled with the border colour. |
+
+- A picture without a clipping path is left as it is, and `ConvertedImage.Clipped` is `false`. With one, the path replaces
+  any transparency the picture had.
+- Transparent pixels always count as border for `Trim`. Specks are ignored: a single pixel, and on a picture above
+  1000 px whatever averages out when it is reduced to that size. A picture that is all border is kept whole.
+- `ImageColor` is `(R, G, B, A)`, with `White`, `Black` and `Transparent`.
+- The input is any file recognised as `DocumentFormat.Image`; anything else fails with `UnsupportedFormatException`. A
+  damaged picture fails with `InvalidDocumentException` even when part of it could be read.
+- The picture is turned upright by its EXIF orientation. Of the metadata only the colour profile is kept.
+
+| Format | Transparency | Resolution | Colour profile | Longest side |
+|---|---|---|---|---|
+| PNG | yes | yes | yes | |
+| JPEG | no, white | yes, whole DPI | yes | 65500 px |
+| WebP | yes | no | yes | 16383 px |
+| TIFF (LZW) | yes | yes | yes | |
+| GIF (256 colours) | a pixel is opaque or transparent | no | no | 65535 px |
+| BMP (24-bit) | no, white | yes | no | |
+| TGA (24-bit, 32-bit with transparency) | yes | no | no | 65535 px |
+
+A result longer than the format holds fails with `ResourceLimitExceededException`; unlike a thumbnail, it is never written
+in another format.
+
 ## ResourceLimits
 
 | Property | Type | Default | Range | Meaning |
 |---|---|---|---|---|
 | `MaxPixels` | `long` | 16384 x 16384 (268,435,456) | at least 1 | Largest picture, in pixels, that is decoded or produced: an image file, a video frame, a rendered page, the full-size image. |
 | `MaxInputBytes` | `long` | 1 GiB | 1 byte to 2 GiB (`int.MaxValue`) | Largest input read into memory. |
-| `Timeout` | `TimeSpan?` | 60 s | positive, or `null` for none | Upper bound for one call (`Generate*` or `Inspect*`). |
+| `Timeout` | `TimeSpan?` | 60 s | positive, or `null` for none | Upper bound for one call (`Generate*`, `Inspect*` or `ImageConverter.Convert`). |
 | `MaxIccProfileBytes` | `int` | 4 MiB | 0 or more; 0 keeps no profile | Largest ICC colour profile kept from an image file. |
 
 - An **image file** or **video frame** above `MaxPixels` fails with `ResourceLimitExceededException`. The pixel count
@@ -227,7 +278,8 @@ Notes:
   library cannot interrupt is bounded before it starts instead (see [security.md](security.md#limits)). A video also
   has its own limit, `VideoOptions.Timeout`. The caller's `CancellationToken` still reports `OperationCanceledException`.
 
-- The **ICC profile** of an image file is copied into every PNG produced from it, so a profile above
+- The **ICC profile** of an image file is copied into every PNG produced from it (and into what
+  `ImageConverter` writes, where the format can hold one), so a profile above
   `MaxIccProfileBytes` is left out, and so is one that is not well formed (no profile header, or fewer bytes than
   its header declares) or that describes another kind of pixel than the thumbnails have (the print profile of a
   CMYK picture, whose thumbnails are RGB). The picture is still produced, without a profile; no exception is
@@ -237,7 +289,7 @@ Other limits are fixed and cannot be configured; see [security.md](security.md#l
 
 ## CancellationToken
 
-Every `Generate*` method takes an optional `CancellationToken`. It is checked:
+Every `Generate*` method, and `ImageConverter.Convert`, takes an optional `CancellationToken`. It is checked:
 
 - before the call starts;
 - between pages and in recursive readers while a document is read and laid out;
