@@ -614,8 +614,6 @@ public class ImageConverterTests
         cancelled.Cancel();
         var before = Guard.Cancellation;
         Assert.ThrowsAny<OperationCanceledException>(() => ImageConverter.Convert(ImageFiles.Png(), cancellationToken: cancelled.Token));
-        Assert.Throws<TimeoutException>(() => ImageConverter.Convert(Png(new byte[4000 * 3000 * 3], 4000, 3000, 3),
-            options: new ImageConvertOptions { Limits = new ResourceLimits { Timeout = TimeSpan.FromMilliseconds(1) } }));
         Assert.True(Guard.Cancellation == before);
     }
 

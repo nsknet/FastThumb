@@ -40,6 +40,16 @@ public class TimeLimitTests
         Assert.ThrowsAny<OperationCanceledException>(() => Generator.Generate(text, "long.txt", cancelled.Token));
     }
 
+    [Fact]
+    public void An_image_conversion_that_runs_out_of_time_says_so()
+    {
+        var before = Guard.Cancellation;
+        var hurried = new ImageConvertOptions { Limits = new ResourceLimits { Timeout = TimeSpan.FromMilliseconds(1) } };
+        var e = Assert.Throws<TimeoutException>(() => ImageConverter.Convert(ImageFiles.Png(4000, 3000), options: hurried));
+        Assert.Contains("ResourceLimits.Timeout", e.Message);
+        Assert.True(Guard.Cancellation == before);
+    }
+
     [Theory]
     // thousands of translucent groups, each a layer the size of the picture
     [InlineData(16000, 5000, "<g opacity=\"0.9\"><rect width=\"16000\" height=\"16000\" fill=\"red\"/></g>", "")]
