@@ -269,6 +269,7 @@ public static unsafe class ClippingPath
         out CancellationTokenSource? deadline,
         out CancellationToken prevToken)
     {
+        SupportedPlatform.Require();
         limits ??= ResourceLimits.Default;
         if (pngCompressionLevel is < 0 or > 9)
             throw new ArgumentException("PNG compression level must be between 0 and 9.", nameof(pngCompressionLevel));

@@ -1,7 +1,7 @@
 # The `fastthumb` command-line tool
 
 `fastthumb` is a thin front end over the FastThumb library: it makes thumbnails and preview PDFs for single files
-or whole directory trees. It behaves the same on Windows, Linux and macOS (see [linux.md](linux.md) for fonts and
+or whole directory trees. It behaves the same on Windows and Linux (see [linux.md](linux.md) for fonts and
 containers).
 
 ## Build and run

@@ -18,19 +18,17 @@ output goes to `src/FastThumb/runtimes/<rid>/native/`:
 |---|---|---|
 | `win-x86`, `win-x64`, `win-arm64` | `thumbvideo.dll` | |
 | `linux-x64`, `linux-arm64` | `libthumbvideo.so` | glibc 2.17 |
-| `osx-x64`, `osx-arm64` | `libthumbvideo.dylib` | macOS 11 |
 
 ## 1. Files in this directory
 
 | File | Purpose |
 |---|---|
-| [build.sh](build.sh) | The one build script: fetches the sources, builds dav1d, configures and builds FFmpeg, links the shim. Runs on Linux, macOS and Windows (Git Bash). |
+| [build.sh](build.sh) | The one build script: fetches the sources, builds dav1d, configures and builds FFmpeg, links the shim. Runs on Linux and Windows (Git Bash). |
 | [thumbvideo.c](thumbvideo.c) | The shim: opens the video through read and seek callbacks, seeks, decodes, converts to RGB24. |
 | [zigcc.sh](zigcc.sh) | Wraps `zig cc` as FFmpeg's compiler (drops a few arguments zig does not accept). |
 | [pkgconf.sh](pkgconf.sh) | Stand-in for `pkg-config`: answers FFmpeg's one question about dav1d. |
 | [nm.sh](nm.sh) | Stand-in for `nm`: tells FFmpeg's configure whether C symbols get a leading underscore on the target. |
 | [exports.map](exports.map) | Linux: export only the three `tv_*` functions and hide every FFmpeg symbol. |
-| [exports.txt](exports.txt) | macOS: the same list of exported symbols. |
 
 ## 2. Tools
 
@@ -79,12 +77,6 @@ python -m venv ~/thumbvideo-venv
 export PATH="$HOME/thumbvideo-venv/Scripts:$PATH"
 ```
 
-### macOS
-
-```bash
-brew install zig make nasm meson ninja
-```
-
 ## 3. Build
 
 Run from the repository root:
@@ -93,7 +85,7 @@ Run from the repository root:
 sh native/thumbvideo/build.sh linux-x64
 ```
 
-The argument is one of `win-x86`, `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`.
+The argument is one of `win-x86`, `win-x64`, `win-arm64`, `linux-x64`, `linux-arm64`.
 
 The script:
 
@@ -101,7 +93,7 @@ The script:
 2. builds dav1d with meson and ninja into `libdav1d.a`;
 3. runs FFmpeg's `configure` with the demuxer, decoder, parser and bitstream-filter lists at the top of the script,
    then builds four static libraries with `make`;
-4. compiles `thumbvideo.c` and links everything into one `.dll`, `.so` or `.dylib` in
+4. compiles `thumbvideo.c` and links everything into one `.dll` or `.so` in
    `src/FastThumb/runtimes/<rid>/native/`.
 
 Optional environment variables:
@@ -262,11 +254,11 @@ Each of these is a failure that was hit while building FFmpeg with zig; removing
 | The `native()` function and `sed` on `Makefile` and `config.mak` | A native Windows `make` does not understand the `/c/...` paths that `configure` writes. |
 | `sed ... HAVE_SYSCTL 0` | For glibc 2.17 targets `sysctl()` links, but its header is gone from the glibc headers zig ships: `sys/sysctl.h not found`. |
 | `-fno-sanitize=undefined` | `zig cc` enables undefined-behaviour traps by default; FFmpeg and dav1d would crash at run time. |
-| `-fstack-protector-strong -D_FORTIFY_SOURCE=2` (Linux), `-fstack-protector-strong` (macOS) | The input is untrusted: stack canaries and checked string and memory functions turn some buffer overflows into a process abort instead of executing foreign code. zig ignores both flags for mingw targets, so the Windows builds do not have them. The flags are part of the stamp: changing them rebuilds from scratch. |
-| `exports.map` / `exports.txt` (instead of `--exclude-libs`) | zig's linker has no `--exclude-libs`; without the list the library exports every FFmpeg symbol, which can clash with another libav in the same process. |
+| `-fstack-protector-strong -D_FORTIFY_SOURCE=2` (Linux) | The input is untrusted: stack canaries and checked string and memory functions turn some buffer overflows into a process abort instead of executing foreign code. zig ignores both flags for mingw targets, so the Windows builds do not have them. The flags are part of the stamp: changing them rebuilds from scratch. |
+| `exports.map` (instead of `--exclude-libs`) | zig's linker has no `--exclude-libs`; without the list the library exports every FFmpeg symbol, which can clash with another libav in the same process. |
 | `-Wl,-Bsymbolic` (Linux) | Makes the library resolve its own FFmpeg symbols internally. |
 | `pkgconf.sh` | Build machines may have no pkg-config, and FFmpeg only finds dav1d through pkg-config. |
-| `nm.sh` | zig ships no `nm`. FFmpeg's configure runs `nm` once to learn the symbol prefix of the target; with no answer it assumes none, and on macOS the assembly functions then lack the underscore the C code links against ("undefined symbol: _ff_..."). 32-bit Windows (`win-x86`) prefixes too. |
+| `nm.sh` | zig ships no `nm`. FFmpeg's configure runs `nm` once to learn the symbol prefix of the target; with no answer it assumes none, and on 32-bit Windows (`win-x86`) the assembly functions then lack the underscore the C code links against ("undefined symbol: _ff_..."). |
 | `--enable-bsf=extract_extradata` | MPEG-TS and MPEG-PS carry parameter sets in the stream; without this filter the decoder cannot start after a seek ("non-existing PPS"). |
 | `rm -f thumbvideo.lib` | zig writes an import library next to the DLL; nothing uses it. |
 | Threads left enabled | With threads disabled, FFmpeg's static table initialisation is not safe when several threads make their first call at the same time. |

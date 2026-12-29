@@ -7,9 +7,8 @@
 #
 #   win-x86, win-x64, win-arm64 thumbvideo.dll        (win-x86: 32-bit .NET Framework applications)
 #   linux-x64, linux-arm64      libthumbvideo.so      (glibc >= 2.17)
-#   osx-x64, osx-arm64          libthumbvideo.dylib   (macOS >= 11)
 #
-# Every target is cross-compiled from any host (Linux, macOS, or Windows with Git Bash).
+# Every target is cross-compiled from any host (Linux, or Windows with Git Bash).
 # Needs: zig, make, git, meson + ninja (for dav1d), a POSIX shell, and nasm for the x86 and x64 targets.
 # The SIMD code of FFmpeg and dav1d makes decoding several times faster than the C fallback: x86 and x64 use nasm,
 # arm64 uses the assembler built into zig. ASM=0 builds without it.
@@ -20,7 +19,7 @@ set -eu
 FFMPEG_TAG="${FFMPEG_TAG:-n9.0.2}"
 DAV1D_TAG="${DAV1D_TAG:-1.5.4}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
-RID="${1:?usage: build.sh win-x86|win-x64|win-arm64|linux-x64|linux-arm64|osx-x64|osx-arm64}"
+RID="${1:?usage: build.sh win-x86|win-x64|win-arm64|linux-x64|linux-arm64}"
 WORK="${WORK:-$HERE/.work}"
 OUT="${OUT:-$HERE/../../src/FastThumb/runtimes/$RID/native}"
 
@@ -32,14 +31,11 @@ case "$RID" in
   win-arm64)   TARGET=aarch64-windows-gnu;    OS=mingw32; ARCH=aarch64; LIB=thumbvideo.dll;      HARDEN="" ;;
   linux-x64)   TARGET=x86_64-linux-gnu.2.17;  OS=linux;   ARCH=x86_64;  LIB=libthumbvideo.so;    HARDEN="$HARDEN_GNU" ;;
   linux-arm64) TARGET=aarch64-linux-gnu.2.17; OS=linux;   ARCH=aarch64; LIB=libthumbvideo.so;    HARDEN="$HARDEN_GNU" ;;
-  osx-x64)     TARGET=x86_64-macos.11.0;      OS=darwin;  ARCH=x86_64;  LIB=libthumbvideo.dylib; HARDEN="-fstack-protector-strong" ;;
-  osx-arm64)   TARGET=aarch64-macos.11.0;     OS=darwin;  ARCH=aarch64; LIB=libthumbvideo.dylib; HARDEN="-fstack-protector-strong" ;;
   *) echo "unknown target $RID" >&2; exit 2 ;;
 esac
 case "$OS" in
   mingw32) MESON_OS=windows; EXTRA_LIBS="-lbcrypt"; GC="-Wl,--gc-sections" ;;
   linux)   MESON_OS=linux;   EXTRA_LIBS="-lm -lpthread -Wl,--version-script=$HERE/exports.map -Wl,-Bsymbolic"; GC="-Wl,--gc-sections" ;;
-  darwin)  MESON_OS=darwin;  EXTRA_LIBS="-Wl,-exported_symbols_list,$HERE/exports.txt -Wl,-install_name,@rpath/$LIB"; GC="-Wl,-dead_strip" ;;
 esac
 if [ "${ASM:-1}" != 1 ];     then VARIANT="$RID-noasm"; DAV1D_ASM=false; FF_ASM="--disable-asm"
 elif [ "$ARCH" = x86_64 ] || [ "$ARCH" = x86 ]; then VARIANT="$RID";       DAV1D_ASM=true;  FF_ASM="--x86asmexe=nasm"

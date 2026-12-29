@@ -94,7 +94,7 @@ Attack surface is reduced by leaving code out:
 - **PDFium**: the build used has no V8 and no XFA, and FastThumb does not initialise form filling, so JavaScript in a
   PDF never runs. No password is ever supplied.
 - **thumbvideo** exports three functions only; all FFmpeg symbols are hidden. The Linux builds are compiled with
-  `-fstack-protector-strong -D_FORTIFY_SOURCE=2` and the macOS builds with `-fstack-protector-strong` (the toolchain
+  `-fstack-protector-strong -D_FORTIFY_SOURCE=2` (the toolchain
   does not support these flags for the Windows targets).
 
 ## Residual risks

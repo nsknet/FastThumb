@@ -51,7 +51,7 @@
     <rect x="264" width="138" height="34" rx="17" fill="#10b981" fill-opacity=".12" stroke="#10b981" stroke-opacity=".5"/>
     <text class="chip" x="333" y="22" text-anchor="middle">0 processes</text>
     <rect x="414" width="150" height="34" rx="17" fill="#f59e0b" fill-opacity=".12" stroke="#f59e0b" stroke-opacity=".5"/>
-    <text class="chip" x="489" y="22" text-anchor="middle">Win·Linux·macOS</text>
+    <text class="chip" x="489" y="22" text-anchor="middle">Windows·Linux</text>
   </g>
   <text x="68" y="360" font-family="ui-monospace,SFMono-Regular,Consolas,Menlo,monospace" font-size="17" fill="#94a3b8"><tspan fill="#a78bfa">var</tspan> result = <tspan fill="#67e8f9">ThumbnailGenerator</tspan>.Default.<tspan fill="#fde68a">GenerateFromFile</tspan>(<tspan fill="#86efac">"deck.pptx"</tspan>);</text>
 

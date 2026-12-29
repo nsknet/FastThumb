@@ -10,7 +10,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-brightgreen.svg" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/price-free-brightgreen.svg" alt="Free">
   <img src="https://img.shields.io/badge/.NET-Framework%204.6.2%2B%20%7C%206%2B-512BD4.svg" alt=".NET Framework 4.6.2+ | .NET 6+">
-  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-0ea5e9.svg" alt="Windows | Linux | macOS">
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-0ea5e9.svg" alt="Windows | Linux">
 </p>
 
 <p align="center">
@@ -104,7 +104,7 @@ step, is in [docs/architecture.md](docs/architecture.md).
   reading a video.
 - **Hardened for untrusted input**: limits on pixels, input size, decompressed parts, XML depth, nesting, pages and
   video decoding time. See [docs/security.md](docs/security.md).
-- **Cross-platform**: Windows, Linux (glibc) and macOS, x64 and arm64.
+- **Cross-platform**: Windows and Linux (glibc), x64 and arm64.
 - **Command-line tool**: `fastthumb` processes single files or whole directory trees, with JSON-lines output for
   scripting.
 
@@ -374,7 +374,6 @@ See [docs/linux.md](docs/linux.md) for fonts, base images and container advice.
 |---|---|---|
 | Windows | `win-x64`, `win-arm64`, `win-x86` | `win-x86`: 32-bit .NET Framework processes. |
 | Linux | `linux-x64`, `linux-arm64` | glibc-based distributions (Debian, Ubuntu, RHEL, ...). musl/Alpine is not supported. Needs fontconfig and fonts, see [docs/linux.md](docs/linux.md). |
-| macOS | `osx-x64`, `osx-arm64` | macOS 11 or later. |
 
 `win-x64` and `linux-x64` are the most tested; the other platforms are built and tested in CI.
 
@@ -435,7 +434,7 @@ The video library `thumbvideo` is a native build output and is not committed (`s
 git-ignored). CI builds it for all six runtime identifiers; locally, build it for your platform with
 
 ```bash
-sh native/thumbvideo/build.sh linux-x64     # or win-x86, win-x64, win-arm64, linux-arm64, osx-x64, osx-arm64
+sh native/thumbvideo/build.sh linux-x64     # or win-x86, win-x64, win-arm64, linux-arm64
 ```
 
 which needs zig, make, git, meson, ninja and, for the x64 targets, nasm; see [docs/native.md](docs/native.md).

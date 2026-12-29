@@ -58,7 +58,8 @@ public interface IThumbnailGenerator
 /// <remarks>
 /// Errors: <see cref="UnsupportedFormatException"/> (format or codec not supported), <see cref="InvalidDocumentException"/>
 /// (damaged input), <see cref="ResourceLimitExceededException"/> (a limit was exceeded), <see cref="TimeoutException"/>
-/// (<see cref="VideoOptions.Timeout"/>), <see cref="OperationCanceledException"/>, and <see cref="IOException"/> from the stream.
+/// (<see cref="VideoOptions.Timeout"/>), <see cref="OperationCanceledException"/>, <see cref="PlatformNotSupportedException"/>
+/// (neither Windows nor Linux), and <see cref="IOException"/> from the stream.
 /// </remarks>
 public sealed class ThumbnailGenerator : IThumbnailGenerator
 {
@@ -95,7 +96,12 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
     /// of changing at the first thumbnail. Only libvips is loaded: PDFium, Skia and the video decoder still load when a file
     /// needs them. Calling it again does nothing.
     /// </summary>
-    public static void ApplyProcessSettings() => Thumbnailer.ApplyProcessSettings();
+    /// <exception cref="PlatformNotSupportedException">The system is neither Windows nor Linux.</exception>
+    public static void ApplyProcessSettings()
+    {
+        SupportedPlatform.Require();
+        Thumbnailer.ApplyProcessSettings();
+    }
 
     /// <summary>Recognises the format of a file from its content.</summary>
     /// <param name="data">The whole file (ZIP-based formats keep their directory at the end).</param>
@@ -211,6 +217,7 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
     /// </summary>
     private static T Run<T>(string operation, long? inputBytes, Func<T> work, CancellationToken cancellationToken, TimeSpan? timeout) where T : class
     {
+        SupportedPlatform.Require();
         cancellationToken.ThrowIfCancellationRequested();
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         using var activity = Telemetry.Start(operation, inputBytes);
