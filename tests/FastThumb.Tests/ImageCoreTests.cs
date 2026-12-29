@@ -282,6 +282,32 @@ public class ImageCoreTests
         Assert.Equal((20, 40, 220), (px[(60 * 120 + 60) * 3], px[(60 * 120 + 60) * 3 + 1], px[(60 * 120 + 60) * 3 + 2]));
     }
 
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
+    public void ClippingPath_is_turned_with_the_picture(int orientation)
+    {
+        // the path is stored for the pixels as the file holds them; the picture is turned upright before it is cut
+        var clipped = ClippingPath.ClipOnBackground(ImageFiles.ClippedJpeg(120, 80, orientation), "a.jpg", square: false);
+        Assert.True(clipped.Clipped);
+        Assert.Equal(orientation >= 5 ? (80, 120) : (120, 80), (clipped.Width, clipped.Height));
+        using var image = Image.NewFromBuffer(clipped.Data);
+        var pixels = image.WriteToMemory<byte>();
+        int red = 0, white = 0;
+        for (var i = 0; i < pixels.Length; i += 3)
+        {
+            if (pixels[i] == 255 && pixels[i + 1] == 255 && pixels[i + 2] == 255) white++;
+            else if (pixels[i] > 150 && pixels[i + 1] < 60) red++;
+        }
+        Assert.Equal((2400, 7200), (red, white));
+    }
+
     private static byte[] BuildPhotoshop8BimSquarePath()
     {
         const double fixed824 = 1u << 24;

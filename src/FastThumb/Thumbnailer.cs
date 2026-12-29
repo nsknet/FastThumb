@@ -679,6 +679,7 @@ internal static class Thumbnailer
         CheckPixels(original.Width, original.Height, maxPixels);
         using var upright = original.Autorot();
         var buf = PixelBuffer.FromNetVips(upright, Guard.Cancellation, readIcc, maxIccBytes);
+        if (original.GetTypeOf("orientation") != 0 && original.Get("orientation") is int orientation and >= 2 and <= 8) buf.Orientation = orientation;
         return dropOpaqueAlpha ? buf.DropOpaqueAlpha(parallel) : buf;
     }
 
