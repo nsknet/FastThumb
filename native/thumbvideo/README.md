@@ -212,7 +212,9 @@ Behaviour:
 - Limits keep a damaged file from hanging or exhausting the process: `timeout_ms` (60 seconds by default on the
   managed side, checked for every packet and by FFmpeg's interrupt callback), 4000 packets per attempt, and at most
   8192 x 4352 pixels per frame (16384 per side), checked in the stream header, during stream probing and by each
-  decoder before it allocates.
+  decoder before it allocates, on the size before cropping. The pictures a decoder holds at once are limited to 1.5 GB,
+  the tables of an MP4 file to 512 MB over all tracks, and the pictures of one AV1 packet to 64, those that are never
+  shown included.
 
 Set the environment variable `THUMBVIDEO_LOG` to get FFmpeg's diagnostics on standard error when a file will not
 open.

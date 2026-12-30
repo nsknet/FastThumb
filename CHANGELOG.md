@@ -25,6 +25,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - The clipping path of a picture with an EXIF orientation other than upright was applied without turning it, so
   `ClippingPath.ClipOnBackground` and its variants cut out the wrong part.
+- Limits against hostile files no longer refuse ordinary ones: long texts, worksheets of many rows, documents with many
+  large photos, SVG files of older Illustrator versions, PDF drawings with many small hatched shapes, photos above
+  32 MB whose metadata mentions an SVG, XPS maps and technical drawings, and JPEG 2000 pictures of more than about
+  90 megapixels.
+- `Inspect` of an EPS file without `%%BoundingBox` reports the size its preview or artwork declares without decoding it.
+- Illustrator artwork kept only the first eight of nested clipping paths.
+- A floating object in a header or footer was missing from the pages after the first one laid out.
+
+### Security
+
+- The checks in front of PDFium and librsvg measured something else than those draw in several cases (names given as the
+  last of several operands, cross-reference streams of updated PDF files, unusual filters, CSS comments and escapes,
+  nested `<use>`), so a crafted file could pass them. For PDF files that also goes for damaged syntax and
+  cross-reference streams, AES padding, page boxes, shading meshes, colour functions, masks, inline images and what a
+  graphics state sets. Pages whose transparent forms nest are drawn with fewer pixels, for PDFium's memory.
+- Decoders that FFmpeg opens to probe a stream found late in the file had no picture size limit, and cropped video was
+  measured after cropping. The tables of all tracks of an MP4 file, and AV1 pictures that are never shown, are limited.
+- The time a path takes to draw is estimated before it is drawn, for XPS pages and Illustrator artwork: a small file could
+  describe one that takes minutes and cannot be interrupted. Overlapping slide records of a PPT file, geometry that XPS
+  pages share, and JPEG 2000 components that are never shown no longer multiply the work.
 
 ## [1.8.0] - 2026-12-22
 

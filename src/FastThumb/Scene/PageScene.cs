@@ -26,17 +26,16 @@ internal sealed class PageScene(float width, float height)
     public float Height { get; } = height;
     public int Count => _ops.Count;
 
-    private const int MaxPagePathPoints = 500_000;
-
-    private void AddOp(Op op)
+    private void AddOp(Op op, int weight = 1)
     {
         if (_ops.Count >= Guard.MaxPageOps)
             throw new ResourceLimitExceededException("The page requires too many drawing operations.");
-        Guard.ConsumeOps();
+        Guard.ConsumeOps(weight);
         _ops.Add(op);
     }
 
-    public void Text(SKFont font, ushort[] glyphs, SKPoint[] positions, SKColor color, string? source = null, float[]? naturalWidths = null) => AddOp(new TextOp(font, glyphs, positions, color, source, naturalWidths));
+    public void Text(SKFont font, ushort[] glyphs, SKPoint[] positions, SKColor color, string? source = null, float[]? naturalWidths = null) =>
+        AddOp(new TextOp(font, glyphs, positions, color, source, naturalWidths), 1 + glyphs.Length / 32);
     public void Line(float x1, float y1, float x2, float y2, float width, SKColor color) => AddOp(new LineOp(x1, y1, x2, y2, width, color));
     public void Image(SKImage image, SKRect target) => AddOp(new ImageOp(image, target));
     public void Shape(Enum kind, SKRect bounds, SKColor? fill, SKColor? stroke, float strokeWidth) => AddOp(new ShapeOp(Convert.ToInt32(kind), bounds, fill, stroke, strokeWidth));
@@ -95,21 +94,30 @@ internal sealed class PageScene(float width, float height)
         using var paint = new SKPaint { IsAntialias = true };
         using var builder = new SKTextBlobBuilder();
         var maxSide = Math.Max(1f, Math.Max(Width, Height));
-        var pageArea = Math.Max(1.0, (double)Width * Height);
-        var maxOverdraw = pageArea * 200.0;
-        var overdraw = 0.0;
-        var totalPathPoints = 0;
+        // the time every call will take, added up before it is made: once begun it cannot be stopped
+        var matrix = canvas.TotalMatrix;
+        var scale = Math.Abs(matrix.ScaleX);
+        int pixelWidth = Math.Max(1, (int)Math.Ceiling(Width * scale)), pixelHeight = Math.Max(1, (int)Math.Ceiling(Height * scale));
+        var spent = 0.0;
+        void Spend(double cost)
+        {
+            Guard.Check();
+            spent += cost;
+            if (cost > PathCost.MaxCall || spent > PathCost.MaxPicture)
+                throw new ResourceLimitExceededException("The page is too complex to draw.");
+        }
         Dictionary<SKImage, SKImage>? rasterCache = null;
+        long rasterPixels = 0;
         HashSet<SKImage>? seenImages = null;
         try
         {
             for (var idx = 0; idx < _ops.Count; idx++)
             {
-                if ((idx & 63) == 0) Guard.Check();
                 var op = _ops[idx];
                 switch (op)
                 {
                     case TextOp text:
+                        Spend(TextCost(text, scale, pixelWidth, pixelHeight));
                         builder.AddPositionedRun(text.Glyphs, text.Font, text.Positions);
                         using (var blob = builder.Build())
                         {
@@ -122,12 +130,10 @@ internal sealed class PageScene(float width, float height)
                         paint.Style = SKPaintStyle.Stroke;
                         paint.StrokeWidth = Math.Clamp(double.IsFinite(line.Width) ? line.Width : 0.5f, 0f, maxSide);
                         paint.Color = line.Color;
+                        Spend(PathCost.Area(new SKRect(line.X1 - paint.StrokeWidth, line.Y1 - paint.StrokeWidth, line.X2 + paint.StrokeWidth, line.Y2 + paint.StrokeWidth), matrix, pixelWidth, pixelHeight));
                         canvas.DrawLine(line.X1, line.Y1, line.X2, line.Y2, paint);
                         break;
                     case ShapeOp shape:
-                        overdraw += Math.Min(pageArea, (double)Math.Abs(shape.Bounds.Width) * Math.Abs(shape.Bounds.Height));
-                        if (overdraw > maxOverdraw)
-                            throw new ResourceLimitExceededException("The page draws too much overlapping area.");
                         for (var pass = 0; pass < 2; pass++)
                         {
                             var color = pass == 0 ? shape.Fill : shape.Stroke;
@@ -135,20 +141,16 @@ internal sealed class PageScene(float width, float height)
                             paint.Style = pass == 0 ? SKPaintStyle.Fill : SKPaintStyle.Stroke;
                             paint.StrokeWidth = Math.Clamp(double.IsFinite(shape.StrokeWidth) ? shape.StrokeWidth : 0f, 0f, maxSide);
                             paint.Color = color.Value;
+                            Spend(PathCost.Area(shape.Bounds, matrix, pixelWidth, pixelHeight));
                             if (shape.Kind == 2) canvas.DrawOval(shape.Bounds, paint);
                             else if (shape.Kind == 1) { var radius = Math.Min(shape.Bounds.Width, shape.Bounds.Height) * 0.1667f; canvas.DrawRoundRect(shape.Bounds, radius, radius, paint); }
                             else canvas.DrawRect(shape.Bounds, paint);
                         }
                         break;
                     case PathOp path:
-                        Guard.Check();
-                        totalPathPoints += path.Path.PointCount;
-                        if (totalPathPoints > MaxPagePathPoints)
-                            throw new ResourceLimitExceededException("The page path geometry is too complex.");
-                        var pb = path.Path.Bounds;
-                        overdraw += Math.Min(pageArea, (double)Math.Abs(pb.Width) * Math.Abs(pb.Height));
-                        if (overdraw > maxOverdraw)
-                            throw new ResourceLimitExceededException("The page draws too much overlapping area.");
+                        if (path.Fill == null && path.Stroke == null) break;
+                        Spend(path.Path.PointCount * 50.0);           // measuring it takes time of its own
+                        var outline = PathCost.Measure(path.Path, matrix, pixelWidth, pixelHeight);
                         for (var pass = 0; pass < 2; pass++)
                         {
                             var color = pass == 0 ? path.Fill : path.Stroke;
@@ -156,14 +158,12 @@ internal sealed class PageScene(float width, float height)
                             paint.Style = pass == 0 ? SKPaintStyle.Fill : SKPaintStyle.Stroke;
                             paint.StrokeWidth = Math.Clamp(double.IsFinite(path.StrokeWidth) ? path.StrokeWidth : 0f, 0f, maxSide);
                             paint.Color = color.Value;
+                            Spend(pass == 0 ? PathCost.Fill(outline) : PathCost.Stroke(outline, paint.StrokeWidth * scale, pixelWidth, pixelHeight));
                             canvas.DrawPath(path.Path, paint);
                         }
                         break;
                     case ImageOp image:
-                        Guard.Check();
-                        overdraw += Math.Min(pageArea, (double)Math.Abs(image.Target.Width) * Math.Abs(image.Target.Height));
-                        if (overdraw > maxOverdraw)
-                            throw new ResourceLimitExceededException("The page draws too many overlapping pictures.");
+                        Spend(PathCost.Area(image.Target, matrix, pixelWidth, pixelHeight) * 10);   // filtered from a scaled copy
                         var img = image.Image;
                         if ((long)img.Width * img.Height >= 1_000_000)
                         {
@@ -173,7 +173,11 @@ internal sealed class PageScene(float width, float height)
                                 rasterCache ??= new Dictionary<SKImage, SKImage>(ReferenceEqualityComparer.Instance);
                                 if (!rasterCache.TryGetValue(img, out var cached))
                                 {
-                                    var raster = img.ToRasterImage();
+                                    // kept only while the pixels of the page stay within those of one large picture; past that
+                                    // it is decoded each time it is drawn, which the time limit bounds
+                                    var pixels = (long)img.Width * img.Height;
+                                    var raster = rasterPixels + pixels <= Guard.MaxEmbeddedPixels ? img.ToRasterImage() : null;
+                                    if (raster != null) rasterPixels += pixels;
                                     cached = raster ?? img;
                                     rasterCache[img] = cached;
                                 }
@@ -191,6 +195,15 @@ internal sealed class PageScene(float width, float height)
                 foreach (var kv in rasterCache)
                     if (!ReferenceEquals(kv.Value, kv.Key)) kv.Value.Dispose();
         }
+    }
+
+    /// <summary>Glyphs up to a couple of hundred pixels are copied from a mask; a larger one is drawn as an outline each time.</summary>
+    private static double TextCost(TextOp text, float scale, int width, int height)
+    {
+        const double outlineEdges = 40;                              // edges side by side in one glyph
+        double size = Math.Abs(text.Font.Size) * scale, across = Math.Min(size, width), down = Math.Min(size, height);
+        if (!(size >= 0)) return 0;
+        return text.Glyphs.Length * (100 + across * down / 2 + (size > 256 ? down * outlineEdges * 30 : 0));
     }
 
     /// <summary>RasterSink: page scaled so its long side is <paramref name="longSide"/> pixels.</summary>

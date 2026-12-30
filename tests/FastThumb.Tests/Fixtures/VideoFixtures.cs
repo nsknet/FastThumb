@@ -52,6 +52,17 @@ public sealed class VideoFactAttribute : FactAttribute
     }
 }
 
+/// <summary>A fact about a limit that came with the second version of the native library: skipped for an older build of it.</summary>
+public sealed class VideoLimitFactAttribute : FactAttribute
+{
+    public VideoLimitFactAttribute()
+    {
+        if (VideoFixtures.Unavailable is { } reason) Skip = reason;
+        else if (VideoFixtures.Files.Count == 0) Skip = "no test videos in tests/fixtures/video (run tests/fixtures/make-videos.sh)";
+        else if (FastThumb.Video.VideoFrame.Version.StartsWith("thumbvideo 1,", StringComparison.Ordinal)) Skip = "the native video library is older than this limit (run native/thumbvideo/build.sh)";
+    }
+}
+
 /// <summary>A theory over the fixture videos that skips when the native video library or the videos are missing.</summary>
 public sealed class VideoTheoryAttribute : TheoryAttribute
 {

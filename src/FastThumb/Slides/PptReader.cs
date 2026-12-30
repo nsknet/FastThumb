@@ -32,6 +32,7 @@ internal static class PptReader
         public readonly Dictionary<TextItem, List<Block>> BuiltTexts = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, (ParaProps Para, RunProps Run, bool Bullet)> MasterStyles = [];  // by text type
         public long PictureTotalBytes;
+        public readonly HashSet<int> SeenShapes = [];   // by offset: records that overlap would bring one shape to every slide
         public SKColor[] Scheme = [SKColors.White, SKColors.Black, SKColors.Gray, SKColors.Black, new(0xFF, 0xBB, 0xE0, 0xE3), new(0xFF, 0x33, 0x33, 0x99), new(0xFF, 0x00, 0x99, 0x99), new(0xFF, 0x99, 0xCC, 0x00)];
 
         public Record At(int offset, int limit = int.MaxValue)
@@ -327,6 +328,8 @@ internal static class PptReader
 
     private static void AddShape(Reader reader, SlideDeck deck, SlideData slide, Record container, List<TextItem> slideTexts, Transform transform)
     {
+        if (!reader.SeenShapes.Add(container.Start)) return;   // a shape belongs to one slide
+        Guard.ConsumeWork(ShapeWork);
         var properties = new Dictionary<int, uint>();
         var anchor = AnchorOf(reader, container, transform);
         int shapeType = 0, placeholder = -1;
@@ -340,6 +343,7 @@ internal static class PptReader
             {
                 case 0xF00A: shapeType = record.Instance; shapeFlags = (uint)reader.I32(record.Start + 4); break;
                 case 0xF00B or 0xF122:
+                    Guard.ConsumeWork(Math.Min(record.Instance, record.Length / 6) / 8);
                     for (var i = 0; i < record.Instance && record.Start + i * 6 + 6 <= record.End; i++)
                         properties[reader.I16(record.Start + i * 6) & 0x3FFF] = (uint)reader.I32(record.Start + i * 6 + 2);
                     break;
@@ -433,6 +437,9 @@ internal static class PptReader
 
     private static readonly bool Debug = Environment.GetEnvironmentVariable("THUMB_PPT_DEBUG") != null;
 
+    /// <summary>Work units of a shape, a paragraph and a run of text: each becomes several objects from a few bytes of the file.</summary>
+    private const int ShapeWork = 10;
+
     private static List<Block> BuildText(Reader reader, TextItem item)
     {
         // defaults for this text type from the master (centre title falls back to title, the body variants to body)
@@ -462,6 +469,7 @@ internal static class PptReader
             var at = 0;
             for (var covered = 0; covered < length && at + 10 <= s.Length;)
             {
+                Guard.ConsumeWork(ShapeWork);
                 var count = BinaryPrimitives.ReadInt32LittleEndian(s.AsSpan(at));
                 at += 6; // run length + indent level
                 var para = basePara.Clone();
@@ -472,6 +480,7 @@ internal static class PptReader
             }
             for (var covered = 0; covered < length && at + 8 <= s.Length;)
             {
+                Guard.ConsumeWork(ShapeWork);
                 var count = BinaryPrimitives.ReadInt32LittleEndian(s.AsSpan(at));
                 at += 4;
                 var run = baseRun.Clone();
@@ -499,6 +508,8 @@ internal static class PptReader
         {
             if (paragraph == null) Start();
             var ch = text[position];
+            if ((position & 0xFFF) == 0) Guard.Check();
+            if (ch is '\r' or '\v') Guard.ConsumeWork(ShapeWork);
             if (ch == '\r') { FlushRun(); blocks.Add(paragraph!); paragraph = null; }
             else if (ch == '\v') { FlushRun(); paragraph!.Inlines.Add(new BreakInline { Props = CurrentRun() }); }
             else if (ch >= ' ') buffer.Append(ch);

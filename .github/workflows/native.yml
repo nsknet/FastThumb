@@ -26,7 +26,7 @@ jobs:
 
       - name: Restore from cache
         id: cache
-        if: inputs.use_cache != false
+        if: format('{0}', inputs.use_cache) != 'false'   # empty when run by hand: use the cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: src/FastThumb/runtimes/${{ matrix.rid }}

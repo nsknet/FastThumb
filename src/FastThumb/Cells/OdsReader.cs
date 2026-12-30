@@ -152,7 +152,7 @@ internal static class OdsReader
                     for (var i = 1; i < copies; i++)
                     {
                         if ((i & 63) == 0) Guard.Check();
-                        Guard.ConsumeCells(source.Count);
+                        if (!Guard.TryConsumeCells(source.Count)) break;
                         sheet.Rows[row + i] = new SortedList<int, CellData>(source);
                     }
                 }

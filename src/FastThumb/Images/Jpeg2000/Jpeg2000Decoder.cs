@@ -84,12 +84,11 @@ internal static class Jpeg2000Decoder
         var (width, height) = At(reduce);
         request.Check(width, height);
 
-        // each component at the reduced resolution, with an aggregate sample cap across all components
-        var count = stream.Components.Length;
-        var planes = new float[count][];
+        // each component of the picture at the reduced resolution, as the 8-bit values it ends up as; components past the
+        // fourth are not shown, so they are not decoded either
+        var count = Math.Min(stream.Components.Length, 4);
+        var planes = new byte[count][];
         var bounds = new (int X0, int Y0, int Width, int Height)[count];
-        var maxTotalSamples = Math.Min(256L << 20, Math.Max(request.MaxPixels * 4L, 64L << 20));
-        long totalSamples = 0;
         for (var c = 0; c < count; c++)
         {
             Guard.Check();
@@ -100,11 +99,9 @@ internal static class Jpeg2000Decoder
             var ch = Math.Max(0, cy1 - cy0);
             bounds[c] = (cx0, cy0, cw, ch);
             request.Check(Math.Max(1, cw), Math.Max(1, ch));
-            var compSamples = (long)cw * ch;
-            totalSamples += compSamples;
-            if (totalSamples > maxTotalSamples)
-                throw new ResourceLimitExceededException("The JPEG 2000 components exceed the total sample budget.");
-            planes[c] = new float[compSamples];
+            planes[c] = new byte[(long)cw * ch];
+            var empty = Level(0, component.Precision);           // where no tile puts a sample
+            if (empty != 0) planes[c].AsSpan().Fill(empty);
         }
 
         var budget = new TileDecoder.Budget();
@@ -123,25 +120,35 @@ internal static class Jpeg2000Decoder
                 foreach (var (partStart, length) in parts) { Buffer.BlockCopy(data, partStart, tileData, at, length); at += length; }
                 (tileStart, tileEnd) = (0, tileData.Length);
             }
-            var samples = new TileDecoder(stream, tile, parameters, tileData, tileStart, tileEnd, entry.Headers?.ToArray(), reduce, budget).Decode();
+            var samples = new TileDecoder(stream, tile, parameters, tileData, tileStart, tileEnd, entry.Headers?.ToArray(), reduce, budget).Decode(count);
             if (parameters.Transform) InverseTransform(samples, parameters.Styles[0].Reversible);
             for (var c = 0; c < count; c++)
             {
                 var (source, sx0, sy0, sw, sh) = samples[c];
                 var (px0, py0, pw, ph) = bounds[c];
+                var precision = stream.Components[c].Precision;
                 for (var y = 0; y < sh; y++)
                 {
+                    if ((y & 255) == 0) Guard.Check();
                     var ty = sy0 + y - py0;
                     if ((uint)ty >= (uint)ph) continue;
                     for (var x = 0; x < sw; x++)
                     {
                         var tx = sx0 + x - px0;
-                        if ((uint)tx < (uint)pw) planes[c][ty * pw + tx] = source[y * sw + x];
+                        if ((uint)tx < (uint)pw) planes[c][ty * pw + tx] = Level(source[y * sw + x], precision);
                     }
                 }
             }
         }
         return Compose(stream, planes, bounds, width, height, reduce, colourSpace);
+    }
+
+    /// <summary>A sample as an 8-bit value: level shift, rounding and scaling (G.1).</summary>
+    private static byte Level(float sample, int precision)
+    {
+        var max = (1L << precision) - 1;
+        var v = Math.Clamp((long)MathF.Round(sample) + (1L << (precision - 1)), 0, max);
+        return (byte)(precision > 8 ? v >> (precision - 8) : precision == 8 ? v : v * 255 / max);
     }
 
     private static int[] Samples(int origin, int count, int step, int first, int samples)
@@ -170,20 +177,17 @@ internal static class Jpeg2000Decoder
     }
 
     /// <summary>
-    /// 8-bit pixels: level shift, rounding and scaling of each component, components sampled more coarsely spread over the
-    /// picture, sYCC turned into RGB. One component is grey, two grey and alpha, three RGB, four or more RGBA.
+    /// 8-bit pixels: the components side by side, those sampled more coarsely spread over the picture, sYCC turned into RGB. One component is grey, two grey and alpha, three RGB, four or more RGBA.
     /// </summary>
-    private static NetVips.Image Compose(Codestream stream, float[][] planes, (int X0, int Y0, int Width, int Height)[] bounds, int width, int height, int reduce, int colourSpace)
+    private static NetVips.Image Compose(Codestream stream, byte[][] planes, (int X0, int Y0, int Width, int Height)[] bounds, int width, int height, int reduce, int colourSpace)
     {
-        var count = Math.Min(planes.Length, 4);
+        var count = planes.Length;
         var bands = count switch { 1 => 1, 2 => 2, 3 => 3, _ => 4 };
         var pixels = new byte[(long)width * height * bands];
         for (var c = 0; c < count; c++)
         {
             Guard.Check();
             var component = stream.Components[c];
-            var max = (1L << component.Precision) - 1;
-            var shift = 1L << (component.Precision - 1);
             var (cx0, cy0, cw, ch) = bounds[c];
             if (cw <= 0 || ch <= 0) continue;
             var plane = planes[c];
@@ -192,12 +196,7 @@ internal static class Jpeg2000Decoder
             for (var y = 0; y < height; y++)
             {
                 var sy = (int)Math.Clamp((Geometry.CeilShift(stream.Y0, reduce) + (long)y) / component.Dy - cy0, 0, ch - 1);
-                for (var x = 0; x < width; x++)
-                {
-                    var sx = columns[x];
-                    var v = Math.Clamp((long)MathF.Round(plane[sy * cw + sx]) + shift, 0, max);
-                    pixels[((long)y * width + x) * bands + c] = (byte)(component.Precision > 8 ? v >> (component.Precision - 8) : component.Precision == 8 ? v : v * 255 / max);
-                }
+                for (var x = 0; x < width; x++) pixels[((long)y * width + x) * bands + c] = plane[sy * cw + columns[x]];
             }
         }
         if (colourSpace == 18 && count >= 3)

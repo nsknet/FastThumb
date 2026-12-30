@@ -10,6 +10,7 @@
  * stream is cheap to thumbnail.
  */
 #include <limits.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,8 @@
 #include <libavutil/mem.h>
 #include <libavutil/time.h>
 #include <libswscale/swscale.h>
+
+#include <dav1d/dav1d.h>
 
 #if defined(_WIN32)
 #define TV_API __declspec(dllexport)
@@ -67,7 +70,10 @@
 #define MAX_PROBE_SIZE   (4 * 1024 * 1024)
 #define MAX_ANALYZE_US   (5 * AV_TIME_BASE)
 #define MAX_PKT_FRAMES   16              /* max shown frames accepted from a single packet (guards AV1 superframes) */
-#define MAX_DECODE_BUFFERS 20            /* caps reference-frame DPB buffers (mitigates 31x 8K HEVC multi-GB DPB) */
+#define MAX_PKT_PICTURES 64              /* max AV1 pictures decoded from a single packet, the ones never shown included */
+#define MAX_LIVE_BYTES   (3LL << 29)     /* pictures the decoder holds at once: 1.5 GB is a dozen 10-bit 8K ones */
+#define MAX_INDEX_WALK   50000000LL      /* samples times tracks that are compared to size the read buffer: a tenth of a second */
+#define MAX_TABLE_BYTES  (512LL << 20)   /* what the MP4 reader allocates for tables, all tracks together */
 
 typedef int (*tv_read)(void *opaque, uint8_t *buffer, int size);         /* bytes read, 0 = end, <0 = error */
 typedef int64_t (*tv_seek)(void *opaque, int64_t offset, int whence);    /* whence 0/1/2 = set/cur/end, 0x10000 = report size; <0 = error */
@@ -93,12 +99,53 @@ typedef struct State {
     AVPacket *packet;
     AVFrame *scratch;
     int stream;
-    int allocated_buffers;
+    int pictures;               /* AV1 pictures begun since the last packet was sent */
+    _Atomic int64_t live_bytes; /* of the pictures the decoder holds */
 } State;
 
+static int expired(void *opaque);
+
+/* Hands a picture's first buffer on, and takes the picture off the count when its last reference goes. */
+typedef struct Held {
+    AVBufferRef *buffer;
+    State *state;
+    int64_t bytes;
+} Held;
+
+static void release_held(void *opaque, uint8_t *data)
+{
+    Held *held = opaque;
+    (void)data;
+    atomic_fetch_sub(&held->state->live_bytes, held->bytes);
+    av_buffer_unref(&held->buffer);
+    av_free(held);
+}
+
+/* A stream may ask for more reference pictures than its level allows: libavcodec keeps them all. */
+static int count_live(State *s, AVFrame *frame)
+{
+    Held *held;
+    AVBufferRef *counted;
+    int64_t bytes = 0;
+    int i;
+
+    for (i = 0; i < AV_NUM_DATA_POINTERS; i++)
+        if (frame->buf[i]) bytes += frame->buf[i]->size;
+    if (!frame->buf[0] || !(held = av_malloc(sizeof(*held)))) return AVERROR(ENOMEM);
+    held->buffer = frame->buf[0];
+    held->state = s;
+    held->bytes = bytes;
+    counted = av_buffer_create(held->buffer->data, held->buffer->size, release_held, held, 0);
+    if (!counted) { av_free(held); return AVERROR(ENOMEM); }
+    frame->buf[0] = counted;
+    return atomic_fetch_add(&s->live_bytes, bytes) + bytes > MAX_LIVE_BYTES ? AVERROR(ENOMEM) : 0;
+}
+
+/* The size a picture is decoded at, before cropping: what max_pixels is compared with is the size after it. */
 static int bounded_get_buffer2(AVCodecContext *avctx, AVFrame *frame, int flags)
 {
-    State *s = avctx->opaque;
+    State *s = avctx->opaque;   /* NULL for a decoder libavformat opened */
+    int ret;
     int64_t cw = avctx->coded_width > 0 ? avctx->coded_width : frame->width;
     int64_t ch = avctx->coded_height > 0 ? avctx->coded_height : frame->height;
     int64_t w = frame->width > 0 ? frame->width : cw;
@@ -107,7 +154,106 @@ static int bounded_get_buffer2(AVCodecContext *avctx, AVFrame *frame, int flags)
     if (cw > MAX_SIDE || ch > MAX_SIDE || w > MAX_SIDE || h > MAX_SIDE) return AVERROR(ENOMEM);
     if (cw * ch > MAX_PIXELS || w * h > MAX_PIXELS) return AVERROR(ENOMEM);
     if (s && expired(s)) return AVERROR(ETIMEDOUT);
-    return avcodec_default_get_buffer2(avctx, frame, flags);
+    if ((ret = avcodec_default_get_buffer2(avctx, frame, flags)) < 0 || !s) return ret;
+    if ((ret = count_live(s, frame)) < 0) av_frame_unref(frame);
+    return ret;
+}
+
+/*
+ * libavformat opens the decoders it probes streams with by this name instead of avcodec_open2 (see zigcc.sh). The options
+ * of avformat_find_stream_info reach only the streams known before it starts, and FLV, MPEG-PS and MPEG-TS find theirs
+ * while reading: those would decode with no pixel limit. A decoder opened again, for the second sample description of an
+ * MP4 track, comes through here as well.
+ */
+int tv_probe_open2(AVCodecContext *avctx, const AVCodec *codec, AVDictionary **options);
+int tv_probe_open2(AVCodecContext *avctx, const AVCodec *codec, AVDictionary **options)
+{
+    if (!avcodec_is_open(avctx)) {
+        avctx->max_pixels = MAX_PIXELS;
+        avctx->get_buffer2 = bounded_get_buffer2;
+    }
+    return avcodec_open2(avctx, codec, options);
+}
+
+/* The call this thread is in: for the two hooks below, which are handed nothing that leads to it. */
+static _Thread_local State *current;
+
+/*
+ * libavcodec opens dav1d by this name instead of dav1d_open (see zigcc.sh). One AV1 packet can hold any number of pictures
+ * that are never shown, and dav1d decodes them all before it returns: asking for the memory of the next one, which it does
+ * on the thread that called it, is the only place to stop it.
+ */
+static _Atomic(int (*)(Dav1dPicture *, void *)) dav1d_allocator;   /* libavcodec's: one function, the same every time */
+
+static int counted_picture(Dav1dPicture *picture, void *cookie)
+{
+    State *s = current;
+    if (s && (expired(s) || (s->decoder && ++s->pictures > MAX_PKT_PICTURES))) return DAV1D_ERR(ENOMEM);
+    return atomic_load(&dav1d_allocator)(picture, cookie);
+}
+
+int tv_dav1d_open(Dav1dContext **context, const Dav1dSettings *settings);
+int tv_dav1d_open(Dav1dContext **context, const Dav1dSettings *settings)
+{
+    Dav1dSettings counted = *settings;
+    atomic_store(&dav1d_allocator, settings->allocator.alloc_picture_callback);
+    counted.allocator.alloc_picture_callback = counted_picture;
+    return dav1d_open(context, &counted);
+}
+
+/*
+ * The MP4 reader allocates its tables by these names (see zigcc.sh). A few bytes declare a table of millions of samples, in
+ * every track: av_max_alloc bounds one table, this all of them. What is freed is not given back, so growing a table step by
+ * step counts each step; a day of video stays far below the limit.
+ */
+static _Thread_local int64_t table_bytes;
+
+static int table_fits(size_t count, size_t size)
+{
+    if (size && count > (size_t)MAX_TABLE_BYTES / size) return 0;
+    if (table_bytes + (int64_t)(count * size) > MAX_TABLE_BYTES) return 0;
+    table_bytes += count * size;
+    return 1;
+}
+
+void *tv_table_malloc_array(size_t count, size_t size);
+void *tv_table_malloc_array(size_t count, size_t size) { return table_fits(count, size) ? av_malloc_array(count, size) : NULL; }
+
+void *tv_table_calloc(size_t count, size_t size);
+void *tv_table_calloc(size_t count, size_t size) { return table_fits(count, size) ? av_calloc(count, size) : NULL; }
+
+void *tv_table_realloc_array(void *table, size_t count, size_t size);
+void *tv_table_realloc_array(void *table, size_t count, size_t size)
+{
+    return table_fits(count, size) ? av_realloc_array(table, count, size) : NULL;
+}
+
+int tv_table_reallocp_array(void *table, size_t count, size_t size);
+int tv_table_reallocp_array(void *table, size_t count, size_t size)
+{
+    if (table_fits(count, size)) return av_reallocp_array(table, count, size);
+    av_freep(table);                                          /* as av_reallocp_array does when it fails */
+    return AVERROR(ENOMEM);
+}
+
+void *tv_table_fast_realloc(void *table, unsigned int *size, size_t wanted);
+void *tv_table_fast_realloc(void *table, unsigned int *size, size_t wanted)
+{
+    return wanted <= *size || table_fits(wanted, 1) ? av_fast_realloc(table, size, wanted) : NULL;
+}
+
+/*
+ * libavformat's, called by the MP4 reader once its tables are read: compares the index of every track with that of every
+ * other, to size the read buffer for tracks far apart. That is a walk of all samples for each track, and nothing can stop it.
+ */
+void ff_configure_buffers_for_index(AVFormatContext *format, int64_t time_tolerance);
+void tv_configure_buffers(AVFormatContext *format, int64_t time_tolerance);
+void tv_configure_buffers(AVFormatContext *format, int64_t time_tolerance)
+{
+    int64_t samples = 0;
+    unsigned i;
+    for (i = 0; i < format->nb_streams; i++) samples += avformat_index_get_entries_count(format->streams[i]);
+    if (samples * format->nb_streams <= MAX_INDEX_WALK) ff_configure_buffers_for_index(format, time_tolerance);
 }
 
 static int io_read(void *opaque, uint8_t *buffer, int size)
@@ -177,6 +323,7 @@ static int grab(State *s, AVFrame *frame, int64_t target)
         if (!started && !(s->packet->flags & AV_PKT_FLAG_KEY) && ++waited < MAX_WAIT_FOR_KEY) { av_packet_unref(s->packet); continue; }
         started = 1;
 
+        s->pictures = 0;
         ret = avcodec_send_packet(s->decoder, s->packet);
         av_packet_unref(s->packet);
         int pkt_frames = 0;
@@ -214,6 +361,7 @@ static int grab(State *s, AVFrame *frame, int64_t target)
         if (++fed >= MAX_AFTER_KEY) break;
     }
     if (!started) return AVERROR_INVALIDDATA;
+    s->pictures = 0;
     avcodec_send_packet(s->decoder, NULL);
     {
         int flush_frames = 0;
@@ -310,6 +458,8 @@ static int attempt(tv_read read, tv_seek seek, void *opaque, double fraction, in
     memset(info, 0, sizeof(*info));
     info->duration = info->frame_time = -1;
     s.read = read; s.seek = seek; s.opaque = opaque; s.stream = -1; s.deadline = deadline;
+    current = &s;
+    table_bytes = 0;
 
     buffer = av_malloc(IO_BUFFER);
     io = buffer ? avio_alloc_context(buffer, IO_BUFFER, 0, &s, io_read, NULL, io_seek) : NULL;
@@ -342,16 +492,7 @@ static int attempt(tv_read read, tv_seek seek, void *opaque, double fraction, in
     }
     if (ret < 0) { fail(error, error_size, "not a readable video container", ret); result = TV_E_CONTAINER; goto done; }
     snprintf(info->container, sizeof(info->container), "%s", s.format->iformat->name);
-    /* find_stream_info decodes frames too: bound pixels on all existing streams and limit probing work */
-    {
-        unsigned count = s.format->nb_streams;
-        AVDictionary **limits = count ? av_calloc(count, sizeof(*limits)) : NULL;
-        if (count && !limits) { fail(error, error_size, "out of memory", 0); result = TV_E_MEMORY; goto done; }
-        for (i = 0; i < count; i++) av_dict_set_int(&limits[i], "max_pixels", MAX_PIXELS, 0);
-        ret = avformat_find_stream_info(s.format, limits);
-        for (i = 0; i < count; i++) av_dict_free(&limits[i]);
-        av_free(limits);
-    }
+    ret = avformat_find_stream_info(s.format, NULL);          /* decodes frames too: tv_probe_open2 bounds their size */
     if (ret < 0) { fail(error, error_size, "cannot read the stream layout", ret); result = TV_E_CONTAINER; goto done; }
 
     ret = av_find_best_stream(s.format, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
@@ -443,6 +584,7 @@ done:
     avcodec_free_context(&s.decoder);
     if (s.format) avformat_close_input(&s.format);
     if (io) { av_freep(&io->buffer); avio_context_free(&io); }
+    current = NULL;
     return result;
 }
 
@@ -478,5 +620,5 @@ TV_API void tv_free(uint8_t *rgb)
 
 TV_API const char *tv_version(void)
 {
-    return "thumbvideo 1, FFmpeg " TV_FFMPEG_TAG ", dav1d " TV_DAV1D_TAG;
+    return "thumbvideo 2, FFmpeg " TV_FFMPEG_TAG ", dav1d " TV_DAV1D_TAG;
 }

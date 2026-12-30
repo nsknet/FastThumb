@@ -10,7 +10,7 @@ namespace FastThumb.Tests;
 /// Regression tests for hostile inputs identified during the security audit across images, SVG, Office readers,
 /// Markdown, RTF, XPS, and PDF pre-flight. Each case must fail cleanly or finish quickly well within limits.
 /// </summary>
-public class AuditSecurityRegressionTests
+public partial class AuditSecurityRegressionTests
 {
     private static readonly ThumbnailOptions FastOptions = ThumbnailOptions.Default with
     {

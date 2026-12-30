@@ -1,4 +1,5 @@
 using System.Globalization;
+using FastThumb.Scene;
 using SkiaSharp;
 
 namespace FastThumb.Images;
@@ -67,6 +68,10 @@ internal static class AiPaths
         return null;
     }
 
+    /// <summary>The size <see cref="Render"/> draws the page at when the full size is wanted, or null without a page box.</summary>
+    public static (int Width, int Height)? Size(ReadOnlySpan<byte> ps) =>
+        Box(ps) is { } box ? Pixels(box.Right - box.Left, box.Top - box.Bottom, 1) : null;
+
     public static NetVips.Image Render(ReadOnlySpan<byte> ps, DecodeRequest request)
     {
         var box = Box(ps) ?? throw new UnsupportedFormatException("The Illustrator file has no bounding box to draw its artwork in.");
@@ -119,8 +124,9 @@ internal static class AiPaths
 
     private sealed class Interpreter(SKCanvas canvas, int canvasWidth, int canvasHeight, int scale)
     {
-        private const int MaxClipDepth = 8;
-        private const long MaxPathWork = 10_000_000_000L;
+        private const long MaxMaskBytes = 256L << 20;
+        private const int MaxDashes = 100_000;
+        private const double MaxDashedCall = 1e9;      // nanoseconds
         private readonly List<double> _stack = [];
         private float[]? _array;
         private int _arrayStart = -1;
@@ -129,9 +135,9 @@ internal static class AiPaths
         private int _points;
         private long _tokens;
         private int _saves;
-        private int _clips;
-        private readonly Stack<int> _clipStack = new();
-        private long _pathWork;
+        private long _masks;                               // bytes of the clip masks in force
+        private readonly Stack<long> _maskStack = new();
+        private double _spent;
         private bool _compound, _compoundFill, _compoundStroke, _clip, _hiddenLayer, _text;
         private SKColor _fill = SKColors.Black, _stroke = SKColors.Black;
         private float _lineWidth = 1, _miter = 4;
@@ -319,10 +325,10 @@ internal static class AiPaths
                     _array = null;
                     break;
                 case "q":
-                    if (_saves < MaxSaves) { canvas.Save(); _saves++; _clipStack.Push(_clips); }
+                    if (_saves < MaxSaves) { canvas.Save(); _saves++; _maskStack.Push(_masks); }
                     break;
                 case "Q":
-                    if (_saves > 0) { canvas.Restore(); _saves--; if (_clipStack.Count > 0) _clips = _clipStack.Pop(); }
+                    if (_saves > 0) { canvas.Restore(); _saves--; _masks = _maskStack.Pop(); }
                     break;
                 case "W":
                     _clip = true;
@@ -378,58 +384,84 @@ internal static class AiPaths
                 if (_clip)
                 {
                     _clip = false;
-                    if (_clips >= MaxClipDepth) return;
-                    _clips++;
-                    path.FillType = SKPathFillType.Winding;
-                    canvas.ClipPath(path, antialias: true);
+                    Clip(path);
                     return;
                 }
                 if (_hiddenLayer || _text || path.IsEmpty) return;
-                var pts = path.PointCount;
-                var bounds = path.Bounds;
-                var spanH = Math.Min(canvasHeight, Math.Max(1.0, Math.Ceiling(bounds.Height * scale)));
-                var spanW = Math.Min(canvasWidth, Math.Max(1.0, Math.Ceiling(bounds.Width * scale)));
-                var est = (long)Math.Min(pts, 100_000) * (long)Math.Min(pts, Math.Max(spanW, 64)) * (long)spanH / 64;
-                _pathWork += Math.Max(pts, est);
-                if (_pathWork > MaxPathWork)
-                    throw new ResourceLimitExceededException("The Illustrator artwork is too complex to draw.");
+                var outline = PathCost.Measure(path, canvas.TotalMatrix, canvasWidth, canvasHeight);
                 path.FillType = evenOdd ? SKPathFillType.EvenOdd : SKPathFillType.Winding;
                 if (fill)
                 {
+                    Spend(PathCost.Fill(outline) + _masks);
                     using var paint = new SKPaint { Color = _fill, Style = SKPaintStyle.Fill, IsAntialias = true };
                     canvas.DrawPath(path, paint);
                 }
                 if (stroke)
                 {
-                    var maxStroke = Math.Max(1f, Math.Max(canvasWidth, canvasHeight) / (float)Math.Max(1, scale) * 0.25f);
-                    var clampedWidth = double.IsFinite(_lineWidth) ? Math.Clamp(_lineWidth, 0f, maxStroke) : 1f;
+                    Guard.Check();
+                    // a line wider than the page covers it all the same
+                    var lineWidth = Math.Min(_lineWidth, 2f * Math.Max(canvasWidth, canvasHeight) / scale);
                     using var paint = new SKPaint
                     {
                         Color = _stroke,
                         Style = SKPaintStyle.Stroke,
                         IsAntialias = true,
-                        StrokeWidth = clampedWidth,
+                        StrokeWidth = lineWidth,
                         StrokeCap = _cap,
                         StrokeJoin = _join,
                         StrokeMiter = Math.Clamp(_miter, 1f, 10f),
                     };
+                    var cost = PathCost.Stroke(outline, lineWidth * scale, canvasWidth, canvasHeight);
                     SKPathEffect? dash = null;
-                    if (_dash != null && _dash.Length > 0)
+                    if (_dash != null)
                     {
+                        // dashes too many to draw in reasonable time are too small to tell from a solid line
                         double cycle = 0;
-                        foreach (var d in _dash) cycle += Math.Abs(d);
-                        var approxLen = (bounds.Width + bounds.Height) * Math.Max(1, pts / 2);
-                        // Avoid tiny dashes on huge paths that generate millions of uninterruptible Skia dash segments.
-                        if (cycle > 0 && approxLen / cycle <= 25_000)
+                        foreach (var d in _dash) cycle += d;
+                        var dashes = outline.Length / (cycle * scale) * (_dash.Length / 2);
+                        var dashed = PathCost.Stroke(outline, lineWidth * scale, canvasWidth, canvasHeight, dashes);
+                        if (dashes <= MaxDashes && dashed <= MaxDashedCall)
+                        {
                             dash = SKPathEffect.CreateDash(_dash, _dashPhase);
+                            cost = dashed;
+                        }
                     }
                     using (dash)
                     {
+                        Spend(cost + _masks);
                         paint.PathEffect = dash;
                         canvas.DrawPath(path, paint);
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// Clips to the path. Each clip in force keeps a mask of its own, up to two bytes for every pixel of the page: past a
+        /// total the bounds of the path stand in for it, which costs nothing.
+        /// </summary>
+        private void Clip(SKPath path)
+        {
+            path.FillType = SKPathFillType.Winding;
+            var outline = PathCost.Measure(path, canvas.TotalMatrix, canvasWidth, canvasHeight);
+            // run-length coded: a few bytes where an edge crosses a row, never more than two a pixel
+            var mask = (long)Math.Min(2 * outline.Area, 16 * outline.Rows);
+            if (_masks + mask > MaxMaskBytes)
+            {
+                canvas.ClipRect(path.Bounds, SKClipOperation.Intersect, false);
+                return;
+            }
+            Spend(PathCost.Fill(outline) + _masks + mask);
+            _masks += mask;
+            canvas.ClipPath(path, antialias: true);
+        }
+
+        /// <summary>Counts the time of a call before it is made: once begun it cannot be stopped.</summary>
+        private void Spend(double cost)
+        {
+            _spent += cost;
+            if (cost > PathCost.MaxCall || _spent > PathCost.MaxPicture)
+                throw new ResourceLimitExceededException("The Illustrator artwork is too complex to draw.");
         }
 
         private static byte Byte(float value) => (byte)Math.Clamp(MathF.Round(value * 255), 0, 255);

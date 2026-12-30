@@ -54,7 +54,7 @@ internal static class OdpReader
             {
                 if (read.TryGetValue(name, out var hit)) return hit;
                 var entry = zip.GetEntry(name);
-                if (entry == null || mediaBytes >= maxMediaBytes) return read[name] = null;
+                if (entry == null || entry.Length > maxMediaBytes - mediaBytes) return read[name] = null;
                 var bytes = Guard.ReadAll(entry, Math.Min(Guard.MaxPartBytes, maxMediaBytes - mediaBytes));
                 mediaBytes += bytes.Length;
                 return read[name] = bytes;

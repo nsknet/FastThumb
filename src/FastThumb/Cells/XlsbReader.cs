@@ -39,7 +39,7 @@ internal static class XlsbReader
         var strings = new List<string>();
         if (Part("xl/sharedStrings.bin") is { } shared)
             foreach (var (type, body) in Records(shared))
-                if (type == 19) strings.Add(WideString(body, 1, out _));   // BrtSSTItem: flags byte, then the text (runs follow)
+                if (type == 19 && strings.Count < SheetSnapshot.MaxSharedStrings) strings.Add(WideString(body, 1, out _));   // BrtSSTItem: flags byte, then the text (runs follow)
 
         var date1904 = false;
         var sheets = new List<SheetSnapshot>();

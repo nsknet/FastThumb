@@ -40,8 +40,8 @@ internal sealed class Paginator
     // per-document shaping cache: the same word in the same font is measured once (documents repeat words heavily)
     private readonly Dictionary<(SKFont Font, string Text), (ushort[] Glyphs, float[] Advances, float Width)> _words = new(WordKeyComparer.Instance);
     private readonly Dictionary<string, SKImage?> _images = new(Guard.SafeOrdinalComparer);
-    private (IReadOnlyList<PageScene.Op> Ops, float Top)? _firstHeader, _defaultHeader;
-    private (IReadOnlyList<PageScene.Op> Ops, float Height)? _firstFooter, _defaultFooter;
+    private (DecorationOps Ops, float Top)? _firstHeader, _defaultHeader;
+    private (DecorationOps Ops, float Height)? _firstFooter, _defaultFooter;
     private PageScene _scene = null!;
     private int _cellDepth;
     private int _lineBudget = int.MaxValue;   // box mode: lines still allowed in the current box
@@ -104,7 +104,7 @@ internal sealed class Paginator
     /// <returns>false when the page limit is reached: layout must stop</returns>
     private bool NewPage()
     {
-        if (_document.Pages.Count >= _maxPages) return false;
+        if (_document.Pages.Count >= _maxPages || (_document.Pages.Count > 0 && Guard.OpsNearlySpent)) return false;
         _scene = new PageScene(_source.Page.Width, _source.Page.Height);
         Guard.Check();
         _document.Pages.Add(_scene);
@@ -124,17 +124,17 @@ internal sealed class Paginator
                 ref var cachedHeader = ref (first ? ref _firstHeader : ref _defaultHeader);
                 if (cachedHeader is { } knownHeader)
                 {
-                    _scene.AppendOps(knownHeader.Ops);
+                    Replay(knownHeader.Ops);
                     _top = knownHeader.Top;
                 }
                 else if (decorations.Header(first) is { Count: > 0 } header)
                 {
-                    var mark = _scene.Count;
+                    var (mark, floats) = (_scene.Count, _floats);
                     var y = decorations.HeaderDistance;
                     _lineBudget = 200;
                     Layout(header, left, width, ref y);
                     var top = Math.Max(page.Top, Math.Min(y, page.Height * 0.5f));
-                    var ops = SnapshotOps(mark);
+                    var ops = SnapshotOps(mark, floats);
                     cachedHeader = (ops, top);
                     _top = top;
                 }
@@ -142,7 +142,7 @@ internal sealed class Paginator
                 ref var cachedFooter = ref (first ? ref _firstFooter : ref _defaultFooter);
                 if (cachedFooter is { } knownFooter)
                 {
-                    _scene.AppendOps(knownFooter.Ops);
+                    Replay(knownFooter.Ops);
                 }
                 else if (decorations.Footer(first) is { Count: > 0 } footer)
                 {
@@ -156,7 +156,7 @@ internal sealed class Paginator
                     mark = _scene.Count;
                     _lineBudget = 200;
                     Layout(footer, left, width, ref y);
-                    cachedFooter = (SnapshotOps(mark), measured);
+                    cachedFooter = (SnapshotOps(mark, floats), measured);
                 }
             }
         }
@@ -168,14 +168,25 @@ internal sealed class Paginator
         return true;
     }
 
-    private PageScene.Op[] SnapshotOps(int fromIndex)
+    /// <summary>
+    /// What was drawn since <paramref name="mark"/>, and apart from it the underlays of floating objects, which went to the
+    /// bottom of the page from <paramref name="floats"/> on and moved the mark up (see <see cref="Rewind"/>).
+    /// </summary>
+    private DecorationOps SnapshotOps(int mark, int floats)
     {
-        var count = _scene.Count - fromIndex;
-        if (count <= 0) return [];
-        var ops = new PageScene.Op[count];
-        for (var i = 0; i < count; i++) ops[i] = _scene.Ops[fromIndex + i];
-        return ops;
+        var added = _floats - floats;
+        return new(_scene.Ops.Skip(floats).Take(added).ToArray(), _scene.Ops.Skip(mark + added).ToArray());
     }
+
+    private void Replay(DecorationOps ops)
+    {
+        _scene.InsertOps(_floats, ops.Floats);
+        _floats += ops.Floats.Length;
+        _scene.AppendOps(ops.Text);
+    }
+
+    /// <summary>A header or footer as drawn: the floating objects under the text of the page, and the rest.</summary>
+    private readonly record struct DecorationOps(PageScene.Op[] Floats, PageScene.Op[] Text);
 
     /// <summary>
     /// Takes back a pass that is being redone (a measuring pass, a row moved to the next page): everything drawn after

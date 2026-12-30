@@ -177,14 +177,38 @@ internal sealed class TileDecoder
         };
     }
 
-    /// <summary>Samples of each component at the kept resolution, before the component transform and level shift.</summary>
-    public (float[] Samples, int X0, int Y0, int Width, int Height)[] Decode()
+    /// <summary>Memory one tile may take while it is decoded: an RGB picture of about 120 megapixels in a single tile.</summary>
+    private const long MaxTileBytes = 2L << 30;
+
+    /// <summary>
+    /// Refuses a tile before anything is allocated for it: each component leaves its samples (4 bytes each), and the one being
+    /// decoded has its bands and two levels of the wavelet transform beside them.
+    /// </summary>
+    private void CheckMemory(int count)
     {
+        long kept = 0, peak = 0;
+        for (var c = 0; c < count; c++)
+        {
+            var keep = _components[c].Resolutions[_components[c].Keep];
+            var bytes = Math.Max(0L, keep.X1 - (long)keep.X0) * Math.Max(0L, keep.Y1 - (long)keep.Y0) * sizeof(float);
+            peak = Math.Max(peak, kept + bytes * 9 / 4);
+            kept += bytes;
+        }
+        if (peak > MaxTileBytes) throw new ResourceLimitExceededException("A JPEG 2000 tile takes too much memory to decode.");
+    }
+
+    /// <summary>
+    /// Samples of the first <paramref name="count"/> components at the kept resolution, before the component transform and
+    /// level shift.
+    /// </summary>
+    public (float[] Samples, int X0, int Y0, int Width, int Height)[] Decode(int count)
+    {
+        CheckMemory(count);
         ReadPackets();
         var tier1 = new Tier1();
-        var result = new (float[], int, int, int, int)[_components.Length];
+        var result = new (float[], int, int, int, int)[count];
         var decodedBlocks = 0;
-        for (var c = 0; c < _components.Length; c++)
+        for (var c = 0; c < count; c++)
         {
             Guard.Check();
             var tc = _components[c];
@@ -205,6 +229,8 @@ internal sealed class TileDecoder
             var keep = tc.Resolutions[tc.Keep];
             result[c] = (Wavelet.Reconstruct(tc.Resolutions.Take(tc.Keep + 1).Select(r => (r.X0, r.Y0, r.X1, r.Y1, r.Bands.Select(b => (b.X0, b.Y0, b.X1, b.Y1, b.Coefficients!)).ToArray())).ToArray(), tc.Style.Reversible),
                 keep.X0, keep.Y0, keep.X1 - keep.X0, keep.Y1 - keep.Y0);
+            foreach (var res in tc.Resolutions)
+                foreach (var band in res.Bands) band.Coefficients = null;      // before the next component takes its own
         }
         return result;
     }

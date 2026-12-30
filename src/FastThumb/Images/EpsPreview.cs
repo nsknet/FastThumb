@@ -53,9 +53,29 @@ internal static class EpsPreview
     {
         var (ps, tiff) = Sections(data);
         if (BoundingBox(ps.Span) is { } box) return box;
-        using var preview = Decode(ps.Span, tiff, DecodeRequest.Full(maxPixels));
+        if (Declared(ps.Span, tiff, maxPixels) is { Width: > 0, Height: > 0 } declared) return declared;
+        using var preview = Decode(ps.Span, tiff, DecodeRequest.Full(maxPixels));   // read lazily: its header alone
         return (preview.Width, preview.Height);
     }
+
+    /// <summary>
+    /// The size of the picture <see cref="Decode(byte[], DecodeRequest)"/> shows at full size, when that is one that is decoded
+    /// or drawn here: from what the file declares, without making it. Null for a TIFF or JPEG preview, whose header says it.
+    /// </summary>
+    private static (int Width, int Height)? Declared(ReadOnlySpan<byte> ps, byte[]? tiff, long maxPixels)
+    {
+        var oneBit = tiff != null && IsOneBit(tiff);
+        if (tiff != null && !oneBit) return null;
+        if (EpsiHeader(ps, minDepth: 8) is { } epsi) return (epsi.Width, epsi.Height);
+        using (var photoshop = Photoshop(ps, DecodeRequest.Full(maxPixels)))    // a JPEG, read lazily
+            if (photoshop != null) return (photoshop.Width, photoshop.Height);
+        if (IllustratorHeader(ps) is { } thumbnail) return (thumbnail.Width, thumbnail.Height);
+        if (AiPaths.IsIllustrator(ps)) return AiPaths.Size(ps);
+        return tiff == null && EpsiHeader(ps, minDepth: 1) is { } mono ? (mono.Width, mono.Height) : null;
+    }
+
+    private static bool IsOneBit(byte[] tiff) =>
+        TiffWalker.Open(tiff) is { Directories.Count: > 0 } walker && (walker.Get(walker.Directories[0], 0x0102) ?? 1) == 1;
 
     public static NetVips.Image Decode(byte[] data, DecodeRequest request)
     {
@@ -66,7 +86,7 @@ internal static class EpsPreview
     private static NetVips.Image Decode(ReadOnlySpan<byte> ps, byte[]? tiff, DecodeRequest request)
     {
         // a 1-bit preview is a dithered stand-in: a grey or colour one comes first, however small
-        var oneBit = tiff != null && TiffWalker.Open(tiff) is { Directories.Count: > 0 } walker && (walker.Get(walker.Directories[0], 0x0102) ?? 1) == 1;
+        var oneBit = tiff != null && IsOneBit(tiff);
         if (tiff != null && !oneBit) return ManagedImages.Embedded(tiff, request);
         var preview = Epsi(ps, request, minDepth: 8) ?? Photoshop(ps, request) ?? Illustrator(ps, request);
         if (preview != null) return preview;
@@ -110,13 +130,7 @@ internal static class EpsPreview
     /// </summary>
     private static NetVips.Image? Epsi(ReadOnlySpan<byte> ps, DecodeRequest request, int minDepth)
     {
-        var key = "%%BeginPreview:"u8;
-        var at = ps.IndexOf(key);
-        if (at < 0) return null;
-        var values = Numbers(Line(ps, at + key.Length));
-        if (values.Count < 3) return null;
-        int width = (int)values[0], height = (int)values[1], depth = (int)values[2];
-        if (depth is not (1 or 2 or 4 or 8) || depth < minDepth) return null;
+        if (EpsiHeader(ps, minDepth) is not var (at, width, height, depth)) return null;
         request.Check(width, height);
         var body = Body(ps, at, "%%EndPreview"u8);
         var rowBytes = (int)(((long)width * depth + 7) / 8);
@@ -137,6 +151,26 @@ internal static class EpsPreview
         return ManagedImages.FromPixels(pixels, width, height, 1);
     }
 
+    private static (int At, int Width, int Height, int Depth)? EpsiHeader(ReadOnlySpan<byte> ps, int minDepth)
+    {
+        var key = "%%BeginPreview:"u8;
+        var at = ps.IndexOf(key);
+        if (at < 0) return null;
+        var values = Numbers(Line(ps, at + key.Length));
+        if (values.Count < 3) return null;
+        int width = (int)values[0], height = (int)values[1], depth = (int)values[2];
+        return depth is 1 or 2 or 4 or 8 && depth >= minDepth ? (at, width, height, depth) : null;
+    }
+
+    private static (int At, int Width, int Height)? IllustratorHeader(ReadOnlySpan<byte> ps)
+    {
+        var key = "%AI7_Thumbnail:"u8;
+        var at = ps.IndexOf(key);
+        if (at < 0) return null;
+        var values = Numbers(Line(ps, at + key.Length));
+        return values.Count >= 3 && values[2] == 8 && ps[at..].IndexOf("%%BeginData:"u8) >= 0 ? (at, (int)values[0], (int)values[1]) : null;
+    }
+
     /// <summary>
     /// Illustrator's "%AI7_Thumbnail: width height 8", then hex data between %%BeginData and %%EndData: a palette of 256 RGB
     /// entries, then one index a pixel, top row first, run-length encoded when it starts with "RLE" (0xFD n b: b repeated n
@@ -144,12 +178,7 @@ internal static class EpsPreview
     /// </summary>
     private static NetVips.Image? Illustrator(ReadOnlySpan<byte> ps, DecodeRequest request)
     {
-        var key = "%AI7_Thumbnail:"u8;
-        var at = ps.IndexOf(key);
-        if (at < 0) return null;
-        var values = Numbers(Line(ps, at + key.Length));
-        if (values.Count < 3 || values[2] != 8) return null;
-        int width = (int)values[0], height = (int)values[1];
+        if (IllustratorHeader(ps) is not var (at, width, height)) return null;
         request.Check(width, height);
         var begin = ps[at..].IndexOf("%%BeginData:"u8);
         if (begin < 0) return null;

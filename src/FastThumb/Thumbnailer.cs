@@ -76,7 +76,7 @@ internal static class Thumbnailer
 
             if (format == DocumentFormat.Pdf)
             {
-                PdfPreflight.Check(data, want.Text ? options.MaxPages ?? DefaultMaxTextPages : 1);
+                var layers = PdfPreflight.Check(data, want.Text ? options.MaxPages ?? DefaultMaxTextPages : 1);
                 List<string>? texts = null;
                 var count = 0;
                 if (want.Text) texts = Pdfium.PageTexts(data, options.MaxPages ?? DefaultMaxTextPages, out count);
@@ -98,7 +98,7 @@ internal static class Thumbnailer
                     : options.Fit == ThumbnailFit.Cover && options.Sizes.Count > 0 ? MasterSide(Pdfium.FirstPageSize(data), options)
                     : options.Sizes.Count > 0 ? options.Sizes.Max() : 0;
                 var fullDpi = want.Images && options.IncludeFullSize ? options.PageDpi ?? 72 : 0;
-                using var bitmap = Pdfium.RenderPage(data, 0, longSide, fullDpi, options.Limits.MaxPixels, out var width, out var height, out count);
+                using var bitmap = Pdfium.RenderPage(data, 0, longSide, fullDpi, PdfPreflight.PixelsFor(layers, options.Limits.MaxPixels), out var width, out var height, out count);
                 var render = Lap(clock);
                 (width, height) = Fit(width, height, options.Limits.MaxPixels);
                 var placeholder = EncodeBitmapOwned(bitmap, width, height, ownedEntries, owners, options, want, cropTop: true);
@@ -228,7 +228,7 @@ internal static class Thumbnailer
         {
             // PDFium has no limit on the work of a page and takes the process down with it: the pages it is about to
             // load (page 1 is the one drawn, text is read from the first ones) are measured first
-            PdfPreflight.Check(data, want.Text ? options.MaxPages ?? DefaultMaxTextPages : 1);
+            var layers = PdfPreflight.Check(data, want.Text ? options.MaxPages ?? DefaultMaxTextPages : 1);
             List<string>? texts = null;
             var count = 0;
             if (want.Text) texts = Pdfium.PageTexts(data, options.MaxPages ?? DefaultMaxTextPages, out count);
@@ -252,7 +252,7 @@ internal static class Thumbnailer
                 : options.Fit == ThumbnailFit.Cover && options.Sizes.Count > 0 ? MasterSide(Pdfium.FirstPageSize(data), options)
                 : options.Sizes.Count > 0 ? options.Sizes.Max() : 0;
             var fullDpi = want.Images && options.IncludeFullSize ? options.PageDpi ?? 72 : 0;
-            using var bitmap = Pdfium.RenderPage(data, 0, longSide, fullDpi, options.Limits.MaxPixels, out var width, out var height, out count);
+            using var bitmap = Pdfium.RenderPage(data, 0, longSide, fullDpi, PdfPreflight.PixelsFor(layers, options.Limits.MaxPixels), out var width, out var height, out count);
             var render = Lap(clock);
             (width, height) = Fit(width, height, options.Limits.MaxPixels);
             var placeholder = EncodeBitmap(bitmap, width, height, images, options, want, cropTop: true);

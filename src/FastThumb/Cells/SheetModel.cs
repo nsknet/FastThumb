@@ -35,13 +35,15 @@ internal sealed class SheetSnapshot
     public const int MaxSheets = 256;
     public const int MaxCellTextLength = 1024;
 
-    /// <summary>Clips an overly long cell string to a displayable length and charges retained text against the per-call budget.</summary>
+    /// <summary>Longest list of shared strings kept; a cell that names a later one stays empty.</summary>
+    public const int MaxSharedStrings = 1 << 22;
+
+    /// <summary>Clips an overly long cell string to a displayable length; empty once the text budget of the call is used up.</summary>
     public static string ClipText(string text, bool chargeBudget = true)
     {
         if (text.Length == 0) return "";
         if (text.Length > MaxCellTextLength) text = text[..MaxCellTextLength];
-        if (chargeBudget) Guard.ConsumeTextChars(text.Length);
-        return text;
+        return !chargeBudget || Guard.TryConsumeTextChars(text.Length) ? text : "";
     }
 
     public string Name = "";
@@ -61,14 +63,14 @@ internal sealed class SheetSnapshot
     public List<(int Row1, int Column1, int Row2, int Column2)> Merges = [];
     public (int Row1, int Column1, int Row2, int Column2)? PrintArea;
 
+    /// <summary>The cell to fill in. Past the cell budget of the workbook it is one that is not kept: the sheet is cut there.</summary>
     public CellData Cell(int row, int column)
     {
-        if (!Rows.TryGetValue(row, out var cells)) Rows[row] = cells = [];
-        if (!cells.TryGetValue(column, out var cell))
-        {
-            Guard.ConsumeCells();
-            cells[column] = cell = new CellData();
-        }
+        if (Rows.TryGetValue(row, out var cells) && cells.TryGetValue(column, out var cell)) return cell;
+        cell = new CellData();
+        if (!Guard.TryConsumeCells()) return cell;
+        if (cells == null) Rows[row] = cells = [];
+        cells[column] = cell;
         return cell;
     }
 

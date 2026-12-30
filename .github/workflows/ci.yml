@@ -27,7 +27,8 @@ jobs:
   native:
     uses: ./.github/workflows/native.yml
     with:
-      use_cache: ${{ inputs.use_native_cache != false }}
+      # inputs are empty on push and pull_request, and an expression takes empty for equal to false: compare as text
+      use_cache: ${{ format('{0}', inputs.use_native_cache) != 'false' }}
 
   format:
     runs-on: ubuntu-24.04

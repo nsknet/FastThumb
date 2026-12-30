@@ -30,7 +30,10 @@ libswscale and libavutil from FFmpeg and with dav1d.
 enabled (no encoders, muxers, filters, audio, network or hardware acceleration). The exact configuration is in
 [native/thumbvideo/build.sh](native/thumbvideo/build.sh). The only change made at build time is to one generated
 configuration header (`HAVE_SYSCTL` is set to 0 so that the library links against old glibc versions); no FFmpeg
-source file is modified.
+source file is modified. Three files, `libavformat/demux.c`, `libavformat/mov.c` and `libavcodec/libdav1d.c`, are
+compiled with definitions that make them call functions of the shim in place of a few of their own, which limit the
+size of probed pictures, the memory of MP4 tables and the number of AV1 pictures in a packet
+([native/thumbvideo/zigcc.sh](native/thumbvideo/zigcc.sh)).
 
 FFmpeg is licensed under the GNU Lesser General Public License, version 2.1 or later. The license text is in the
 FFmpeg source tree as `COPYING.LGPLv2.1` (<https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/COPYING.LGPLv2.1>) and

@@ -212,7 +212,7 @@ internal static partial class MarkdownReader
                         Guard.ConsumeWork();
                         if (rows.Count < maxRows)
                         {
-                            Guard.ConsumeCells(columns.Count);
+                            if (!Guard.TryConsumeCells(columns.Count)) throw new ResourceLimitExceededException($"The document contains more than {Guard.MaxTotalCells:N0} table cells.");
                             rows.Add(SplitRow(lines[i], columns.Count));
                         }
                         i++;

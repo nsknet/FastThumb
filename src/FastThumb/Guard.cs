@@ -19,14 +19,23 @@ internal static class Guard
     /// <summary>Largest total decompressed bytes across all parts of one call.</summary>
     public const long MaxTotalDecompressedBytes = 512L << 20;
 
-    /// <summary>Largest total XML nodes parsed across all XML parts of one call.</summary>
+    /// <summary>Largest total XML nodes built into trees across all XML parts of one call.</summary>
     public const long MaxXmlNodes = 2_000_000;
+
+    /// <summary>Largest total attributes built into trees: each becomes an object about ten times its size in the file.</summary>
+    public const long MaxXmlAttributes = 4_000_000;
 
     /// <summary>Largest embedded picture decoded at full size; a larger one is decoded scaled down (JPEG) or left out.</summary>
     public const long MaxEmbeddedPixels = 64L << 20;
 
-    /// <summary>Largest total decoded pixel memory held for embedded pictures in one document.</summary>
+    /// <summary>
+    /// Largest total memory held for the embedded pictures of one document: the encoded bytes of a picture Skia decodes when
+    /// it is drawn, the pixels of one that is decoded at once.
+    /// </summary>
     public const long MaxTotalImageBytes = 384L << 20;
+
+    /// <summary>Largest total pixels of the embedded pictures of one document: the time that decoding them takes.</summary>
+    public const long MaxTotalImagePixels = 4L << 30;
 
     /// <summary>Largest number of central-directory entries accepted in a ZIP package.</summary>
     public const int MaxZipEntries = 65_536;
@@ -40,8 +49,8 @@ internal static class Guard
     /// <summary>Largest total retained text characters across a document or workbook.</summary>
     public const long MaxTotalTextChars = 32_000_000;
 
-    /// <summary>Largest total scene operations retained across a document.</summary>
-    public const long MaxTotalOps = 500_000;
+    /// <summary>Largest total scene operations retained across a document; a long run of glyphs counts as several.</summary>
+    public const long MaxTotalOps = 2_000_000;
 
     /// <summary>Largest scene operations retained on a single page.</summary>
     public const int MaxPageOps = 100_000;
@@ -57,7 +66,9 @@ internal static class Guard
     {
         public long DecompressedBytes;
         public long XmlNodes;
+        public long XmlAttributes;
         public long ImageBytes;
+        public long ImagePixels;
         public long Cells;
         public long TextChars;
         public long Ops;
@@ -123,24 +134,41 @@ internal static class Guard
             ThrowLimit($"The document contains more than {MaxXmlNodes:N0} XML nodes.");
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool TryConsumeImageBytes(long bytes)
+    private static void ConsumeXmlAttributes(int count)
     {
-        if (bytes <= 0) return true;
         var budget = Budget();
-        if (budget.ImageBytes + bytes > MaxTotalImageBytes) return false;
+        budget.XmlAttributes += count;
+        if (budget.XmlAttributes > MaxXmlAttributes)
+            ThrowLimit($"The document contains more than {MaxXmlAttributes:N0} XML attributes.");
+    }
+
+    /// <summary>Counts a picture: the bytes it holds in memory, and the pixels that are decoded for it.</summary>
+    /// <returns>false when the document has no budget left for it: the picture is left out</returns>
+    private static bool TryConsumeImage(long bytes, long pixels)
+    {
+        var budget = Budget();
+        if (budget.ImageBytes + bytes > MaxTotalImageBytes || budget.ImagePixels + pixels > MaxTotalImagePixels) return false;
         budget.ImageBytes += bytes;
+        budget.ImagePixels += pixels;
         return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void ConsumeCells(long count = 1)
+    public static bool TryConsumeCells(long count = 1)
     {
-        if (count <= 0) return;
         var budget = Budget();
+        if (budget.Cells + count > MaxTotalCells) return false;
         budget.Cells += count;
-        if (budget.Cells > MaxTotalCells)
-            ThrowLimit($"The workbook contains more than {MaxTotalCells:N0} cells.");
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryConsumeTextChars(long count)
+    {
+        var budget = Budget();
+        if (budget.TextChars + count > MaxTotalTextChars) return false;
+        budget.TextChars += count;
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -162,6 +190,9 @@ internal static class Guard
         if (budget.Ops > MaxTotalOps)
             ThrowLimit("The document requires too many drawing operations.");
     }
+
+    /// <summary>Whether the operations left are too few for more full pages: a long document is cut there, as at its page limit.</summary>
+    public static bool OpsNearlySpent => Budget().Ops > MaxTotalOps - 2 * MaxPageOps;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void ConsumeWork(long units = 1)
@@ -424,16 +455,29 @@ internal static class Guard
     /// The reader, failing once elements nest deeper than <see cref="MaxXmlDepth"/> or total nodes exceed <see cref="MaxXmlNodes"/>.
     /// Needed before building a tree (XDocument.Load, XNode.ReadFrom): each node added walks up to the root, so a deep part costs depth squared.
     /// </summary>
-    public static XmlReader Depth(XmlReader reader) => new DepthLimitedReader(reader);
+    public static XmlReader Depth(XmlReader reader) => new DepthLimitedReader(reader, tree: true);
 
-    private sealed class DepthLimitedReader(XmlReader inner) : XmlReader
+    /// <summary>
+    /// Like <see cref="Depth"/>, for a part that is read node by node and not kept: its nodes and attributes are not counted, only
+    /// the size of the part bounds them. A worksheet has five nodes a cell, and most of its rows may lie past the last one printed.
+    /// </summary>
+    public static XmlReader Streamed(XmlReader reader) => new DepthLimitedReader(reader, tree: false);
+
+    private sealed class DepthLimitedReader(XmlReader inner, bool tree) : XmlReader
     {
+        private int _reads;
+
         public override bool Read()
         {
             var more = inner.Read();
             if (more)
             {
-                ConsumeXmlNode();
+                if (tree)
+                {
+                    ConsumeXmlNode();
+                    if (inner.NodeType == XmlNodeType.Element) ConsumeXmlAttributes(inner.AttributeCount);
+                }
+                else if ((++_reads & 1023) == 0) Check();
                 if (inner.Depth > MaxXmlDepth) throw new ResourceLimitExceededException($"XML nested deeper than {MaxXmlDepth} levels");
             }
             return more;
@@ -500,8 +544,8 @@ internal static class Guard
             var pixels = (long)info.Width * info.Height;
             if (pixels <= MaxEmbeddedPixels)
             {
-                // Charge either encoded length or decoded RGBA footprint (bounded) against the per-document image memory budget.
-                if (!TryConsumeImageBytes(Math.Max(data.Size, pixels * 4L))) return null;
+                // decoded only while it is drawn: what stays in memory is the encoded picture
+                if (!TryConsumeImage(data.Size, pixels)) return null;
                 return SKImage.FromEncodedData(data);
             }
             for (var scale = 0.5f; scale >= 0.125f; scale /= 2)
@@ -510,7 +554,7 @@ internal static class Guard
                 var scaledPixels = (long)size.Width * size.Height;
                 if (scaledPixels > MaxEmbeddedPixels) continue;
                 if (size.Width >= info.Width) return null;              // codec cannot scale while decoding
-                if (!TryConsumeImageBytes(scaledPixels * 4L)) return null;
+                if (!TryConsumeImage(scaledPixels * 4L, pixels)) return null;
                 using var bitmap = new SKBitmap(new SKImageInfo(size.Width, size.Height, SKColorType.Rgba8888, SKAlphaType.Premul));
                 if (codec.GetPixels(bitmap.Info, bitmap.GetPixels()) is not (SKCodecResult.Success or SKCodecResult.IncompleteInput)) return null;
                 return SKImage.FromBitmap(bitmap);

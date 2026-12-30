@@ -136,13 +136,17 @@ if [ ! -f ffbuild/config.mak ] || [ "$(cat .thumbvideo-stamp 2>/dev/null)" != "$
   printf '%s' "$STAMP" > .thumbvideo-stamp
 fi
 
+rm -f libavformat/demux.o libavformat/mov.o libavcodec/libdav1d.o   # a tree built before zigcc.sh treated these files apart
 make -j"${JOBS:-8}" libavformat/libavformat.a libavcodec/libavcodec.a libswscale/libswscale.a libavutil/libavutil.a
+for hook in tv_probe_open2:libavformat/demux.o tv_table_calloc:libavformat/mov.o tv_dav1d_open:libavcodec/libdav1d.o; do
+  grep -q "${hook%%:*}" "${hook#*:}" || { echo "${hook#*:} does not call ${hook%%:*}: a limit is missing" >&2; exit 1; }
+done
 
 # --- the shim ----------------------------------------------------------------------------------------
 # shellcheck disable=SC2086
 zig cc -target "$TARGET" -shared -fPIC -Os -fvisibility=hidden $CFLAGS \
   -DTV_FFMPEG_TAG="\"$FFMPEG_TAG\"" -DTV_DAV1D_TAG="\"$DAV1D_TAG\"" \
-  -I../ffmpeg -I. "$HERE/thumbvideo.c" \
+  -I../ffmpeg -I. -I"$TV_DAV1D_INCLUDE" "$HERE/thumbvideo.c" \
   libavformat/libavformat.a libavcodec/libavcodec.a libswscale/libswscale.a libavutil/libavutil.a "$DAV1D/src/libdav1d.a" \
   $EXTRA_LIBS $GC -s -o "$OUT/$LIB"
 

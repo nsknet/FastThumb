@@ -18,6 +18,9 @@ internal static class XpsReader
     private const float Unit = 72f / 96f;   // XPS units are 1/96 inch
     private const int MaxPages = 500;
     private const int MaxCluster = 64;
+
+    /// <summary>Largest total path points of one document, a path counted each time it is parsed and each time it is placed.</summary>
+    private const long MaxPathPoints = 10_000_000;
     private static readonly XNamespace Xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
     private static readonly XNamespace XpsKey = "http://schemas.microsoft.com/xps/2005/06/resourcedictionary-key";
     private static readonly XNamespace OxpsKey = "http://schemas.openxps.org/oxps/v1.0/resourcedictionary-key";
@@ -50,6 +53,16 @@ internal static class XpsReader
         private readonly Dictionary<string, SKImage?> _images = new(Guard.SafeOrdinalIgnoreCaseComparer);
         private readonly Dictionary<(SKTypeface, float, bool, bool), SKFont> _fonts = [];
         private long _fontBytes;
+        private long _pathPoints;
+
+        /// <summary>A page may name one shared geometry any number of times: every copy of it counts.</summary>
+        public void ConsumePathPoints(long count)
+        {
+            Guard.Check();
+            _pathPoints += count;
+            if (_pathPoints > MaxPathPoints) throw new ResourceLimitExceededException("The document has too many path points.");
+        }
+
         private const long MaxFontBytes = 64L << 20;
 
         private static Dictionary<string, ZipArchiveEntry> BuildEntries(ZipArchive archive)
@@ -195,11 +208,9 @@ internal static class XpsReader
     /// <summary>Replays one FixedPage into a scene.</summary>
     private sealed class PageReader(Package package, string pagePath)
     {
-        private const int MaxPagePathPoints = 500_000;
         private readonly Dictionary<string, XElement> _resources = new(Guard.SafeOrdinalComparer);
         private readonly Dictionary<object, SKPath?> _geometries = new();
         private readonly Dictionary<(SKPath, SKMatrix), SKPath> _transformed = new();
-        private int _totalPathPoints;
         private PageScene _scene = null!;
 
         public PageScene Render(XElement page)
@@ -325,6 +336,7 @@ internal static class XpsReader
         {
             if (data is string text)
             {
+                Guard.ConsumeWork(text.Length / 256);
                 // abbreviated syntax = SVG path syntax with an optional fill-rule prefix (F0 even-odd, F1 non-zero)
                 var (pathData, nonZero) = StripFillRule(text);
                 var parsed = SKPath.ParseSvgPathData(pathData);
@@ -332,6 +344,7 @@ internal static class XpsReader
                 return parsed;
             }
             if (data is not XElement geometry) return null;
+            Guard.ConsumeWork(1 + ((string?)geometry.Attribute("Figures"))?.Length / 256 ?? 1);
             bool? figureNonZero = null;
             using var builder = new SKPathBuilder();
             if ((string?)geometry.Attribute("Figures") is { } figures)
@@ -348,6 +361,7 @@ internal static class XpsReader
                 builder.MoveTo(start[0], start[1]);
                 foreach (var segment in figure.Elements())
                 {
+                    Guard.ConsumeWork();
                     var p = Numbers((string?)segment.Attribute("Points") ?? (string?)segment.Attribute("Point") ?? "");
                     switch (segment.Name.LocalName)
                     {
@@ -373,7 +387,11 @@ internal static class XpsReader
             if (!_geometries.TryGetValue(data, out var local))
             {
                 local = Geometry(data);
-                if (local != null) package.Document.Own(local);
+                if (local != null)
+                {
+                    package.Document.Own(local);
+                    package.ConsumePathPoints(local.PointCount);
+                }
                 _geometries[data] = local;
             }
             if (local == null || local.IsEmpty) return;
@@ -392,9 +410,7 @@ internal static class XpsReader
                 }
             }
             if (fill == null && stroke == null) return;
-            _totalPathPoints += local.PointCount;
-            if (_totalPathPoints > MaxPagePathPoints)
-                throw new ResourceLimitExceededException("The page path geometry is too complex.");
+            package.ConsumePathPoints(local.PointCount);
             if (!_transformed.TryGetValue((local, matrix), out var path))
             {
                 path = package.Document.Own(new SKPath(local));
@@ -471,7 +487,7 @@ internal static class XpsReader
                 character += Math.Max(1, clusterCharacters);
             }
             if (glyphs.Count == 0) return;
-            Guard.ConsumeWork(glyphs.Count * 4L);
+            Guard.ConsumeWork(glyphs.Count);
 
             var glyphArr = glyphs.ToArray();
             var natural = font.GetGlyphWidths(glyphArr);   // at the scaled size

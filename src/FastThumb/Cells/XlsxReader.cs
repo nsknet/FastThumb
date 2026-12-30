@@ -49,11 +49,11 @@ internal static class XlsxReader
         if (zip.GetEntry("xl/sharedStrings.xml") is { } sharedEntry)
         {
             using var stream = Guard.Open(sharedEntry);
-            using var reader = Guard.Depth(XmlReader.Create(stream, Guard.Xml));
+            using var reader = Guard.Streamed(XmlReader.Create(stream, Guard.Xml));
             StringBuilder? current = null;
             var phonetic = 0;
             var more = reader.Read();
-            while (more)
+            while (more && strings.Count < SheetSnapshot.MaxSharedStrings)
             {
                 if (reader.NodeType == XmlNodeType.Element)
                 {
@@ -270,7 +270,7 @@ internal static class XlsxReader
 
     private static void ReadSheet(Stream stream, SheetSnapshot sheet, List<string> strings, List<CellStyle> styles, bool date1904, RunProps defaultFont)
     {
-        using var reader = Guard.Depth(XmlReader.Create(stream, Guard.Xml));
+        using var reader = Guard.Streamed(XmlReader.Create(stream, Guard.Xml));
         float? Number(string name) => float.TryParse(reader.GetAttribute(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
         bool On(string name) => reader.GetAttribute(name) is "1" or "true";
         var row = -1;

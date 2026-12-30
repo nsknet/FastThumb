@@ -32,7 +32,7 @@ internal static class PptxReader
         {
             if (_bytes.TryGetValue(path, out var hit)) return hit;
             var entry = zip.GetEntry(path);
-            if (entry == null || _mediaBytes >= MaxMediaBytes) return _bytes[path] = null;
+            if (entry == null || entry.Length > MaxMediaBytes - _mediaBytes) return _bytes[path] = null;
             var bytes = Guard.ReadAll(entry, Math.Min(Guard.MaxPartBytes, MaxMediaBytes - _mediaBytes));
             _mediaBytes += bytes.Length;
             return _bytes[path] = bytes;
