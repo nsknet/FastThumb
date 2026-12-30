@@ -47,12 +47,21 @@ internal static class AiPaths
     {
         foreach (var key in new[] { "%%HiResBoundingBox:"u8.ToArray(), "%%BoundingBox:"u8.ToArray() })
         {
+            var checks = 0;
             for (var at = ps.IndexOf(key); at >= 0;)
             {
-                var values = Numbers(ps[(at + key.Length)..]);
+                if ((++checks & 63) == 0) Guard.Check();
+                var rest = ps[(at + key.Length)..];
+                var lineEnd = rest.IndexOfAny((byte)'\r', (byte)'\n');
+                var lineSpan = lineEnd < 0 ? rest : rest[..lineEnd];
+                var values = Numbers(lineSpan);
                 if (values is [var l, var b, var r, var t, ..] && r > l && t > b) return (l, b, r, t);
-                var next = ps[(at + key.Length)..].IndexOf(key);
-                at = next < 0 ? -1 : at + key.Length + next;
+                // Advance past the entire line so repeated keys on one line stay strictly O(N).
+                if (lineEnd < 0) break;
+                var advance = at + key.Length + lineEnd + 1;
+                if (advance >= ps.Length) break;
+                var next = ps[advance..].IndexOf(key);
+                at = next < 0 ? -1 : advance + next;
             }
         }
         return null;
@@ -84,7 +93,7 @@ internal static class AiPaths
             canvas.Clear(SKColors.White);
             canvas.Scale(scale, -scale);
             canvas.Translate((float)-box.Left, (float)-box.Top);
-            new Interpreter(canvas).Run(ps);
+            new Interpreter(canvas, width, height, scale).Run(ps);
         }
         return ManagedImages.FromPixels(bitmap.Bytes, width, height, 4);
     }
@@ -96,18 +105,22 @@ internal static class AiPaths
     private static List<double> Numbers(ReadOnlySpan<byte> text)
     {
         var end = text.IndexOfAny((byte)'\r', (byte)'\n');
-        var line = System.Text.Encoding.ASCII.GetString(end < 0 ? text[..Math.Min(text.Length, 200)] : text[..end]);
-        var numbers = new List<double>();
+        var len = end < 0 ? Math.Min(text.Length, 256) : Math.Min(end, 256);
+        var line = System.Text.Encoding.ASCII.GetString(text[..len]);
+        var numbers = new List<double>(4);
         foreach (var word in line.Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
         {
             if (!double.TryParse(word, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || !double.IsFinite(value) || Math.Abs(value) > 1e7) break;
             numbers.Add(value);
+            if (numbers.Count >= 4) break;
         }
         return numbers;
     }
 
-    private sealed class Interpreter(SKCanvas canvas)
+    private sealed class Interpreter(SKCanvas canvas, int canvasWidth, int canvasHeight, int scale)
     {
+        private const int MaxClipDepth = 8;
+        private const long MaxPathWork = 10_000_000_000L;
         private readonly List<double> _stack = [];
         private float[]? _array;
         private int _arrayStart = -1;
@@ -116,6 +129,9 @@ internal static class AiPaths
         private int _points;
         private long _tokens;
         private int _saves;
+        private int _clips;
+        private readonly Stack<int> _clipStack = new();
+        private long _pathWork;
         private bool _compound, _compoundFill, _compoundStroke, _clip, _hiddenLayer, _text;
         private SKColor _fill = SKColors.Black, _stroke = SKColors.Black;
         private float _lineWidth = 1, _miter = 4;
@@ -303,10 +319,10 @@ internal static class AiPaths
                     _array = null;
                     break;
                 case "q":
-                    if (_saves < MaxSaves) { canvas.Save(); _saves++; }
+                    if (_saves < MaxSaves) { canvas.Save(); _saves++; _clipStack.Push(_clips); }
                     break;
                 case "Q":
-                    if (_saves > 0) { canvas.Restore(); _saves--; }
+                    if (_saves > 0) { canvas.Restore(); _saves--; if (_clipStack.Count > 0) _clips = _clipStack.Pop(); }
                     break;
                 case "W":
                     _clip = true;
@@ -355,17 +371,28 @@ internal static class AiPaths
 
         private void Draw(bool fill, bool stroke, bool evenOdd)
         {
+            Guard.Check();
             var path = _path.Detach();                 // and the builder starts the next path empty
             using (path)
             {
                 if (_clip)
                 {
                     _clip = false;
+                    if (_clips >= MaxClipDepth) return;
+                    _clips++;
                     path.FillType = SKPathFillType.Winding;
                     canvas.ClipPath(path, antialias: true);
                     return;
                 }
                 if (_hiddenLayer || _text || path.IsEmpty) return;
+                var pts = path.PointCount;
+                var bounds = path.Bounds;
+                var spanH = Math.Min(canvasHeight, Math.Max(1.0, Math.Ceiling(bounds.Height * scale)));
+                var spanW = Math.Min(canvasWidth, Math.Max(1.0, Math.Ceiling(bounds.Width * scale)));
+                var est = (long)Math.Min(pts, 100_000) * (long)Math.Min(pts, Math.Max(spanW, 64)) * (long)spanH / 64;
+                _pathWork += Math.Max(pts, est);
+                if (_pathWork > MaxPathWork)
+                    throw new ResourceLimitExceededException("The Illustrator artwork is too complex to draw.");
                 path.FillType = evenOdd ? SKPathFillType.EvenOdd : SKPathFillType.Winding;
                 if (fill)
                 {
@@ -374,19 +401,33 @@ internal static class AiPaths
                 }
                 if (stroke)
                 {
+                    var maxStroke = Math.Max(1f, Math.Max(canvasWidth, canvasHeight) / (float)Math.Max(1, scale) * 0.25f);
+                    var clampedWidth = double.IsFinite(_lineWidth) ? Math.Clamp(_lineWidth, 0f, maxStroke) : 1f;
                     using var paint = new SKPaint
                     {
                         Color = _stroke,
                         Style = SKPaintStyle.Stroke,
                         IsAntialias = true,
-                        StrokeWidth = _lineWidth,
+                        StrokeWidth = clampedWidth,
                         StrokeCap = _cap,
                         StrokeJoin = _join,
-                        StrokeMiter = _miter,
+                        StrokeMiter = Math.Clamp(_miter, 1f, 10f),
                     };
-                    using var dash = _dash != null ? SKPathEffect.CreateDash(_dash, _dashPhase) : null;
-                    paint.PathEffect = dash;
-                    canvas.DrawPath(path, paint);
+                    SKPathEffect? dash = null;
+                    if (_dash != null && _dash.Length > 0)
+                    {
+                        double cycle = 0;
+                        foreach (var d in _dash) cycle += Math.Abs(d);
+                        var approxLen = (bounds.Width + bounds.Height) * Math.Max(1, pts / 2);
+                        // Avoid tiny dashes on huge paths that generate millions of uninterruptible Skia dash segments.
+                        if (cycle > 0 && approxLen / cycle <= 25_000)
+                            dash = SKPathEffect.CreateDash(_dash, _dashPhase);
+                    }
+                    using (dash)
+                    {
+                        paint.PathEffect = dash;
+                        canvas.DrawPath(path, paint);
+                    }
                 }
             }
         }

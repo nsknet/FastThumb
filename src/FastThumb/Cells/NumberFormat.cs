@@ -139,13 +139,15 @@ internal static class NumberFormat
             var decimalFormat = decimals > 0 ? "." + new string('0', required) + new string('#', decimals - required) : "";
             string body;
             if (exponent >= 0) body = value.ToString("0" + decimalFormat + "E+00", Invariant);
+            else if (Math.Abs(value) >= 1e20) body = value.ToString("0.######E+00", Invariant);
             else
             {
-                var zeros = Math.Max(1, integerPart.Count(ch => ch == '0'));
+                var zeros = Math.Max(1, Math.Min(integerPart.Count(ch => ch == '0'), 32));
                 var integerFormat = integerPart.Contains(',') ? "#,##" + new string('0', Math.Min(zeros, 1)) : new string('0', zeros);
                 body = Math.Round(value, Math.Min(decimals, 15), MidpointRounding.AwayFromZero).ToString(integerFormat + decimalFormat, Invariant);
             }
-            return (negative ? "-" : "") + prefix + body + suffix;
+            var formatted = (negative ? "-" : "") + prefix + body + suffix;
+            return formatted.Length <= 96 ? formatted : formatted[..96];
         }
         catch (Exception)
         {

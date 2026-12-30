@@ -30,7 +30,7 @@ internal static class Inspector
             case DocumentFormat.Video:
                 using (var video = new MemoryStream(data, false)) return Video(video, options);
             case DocumentFormat.Image:
-                return Image(Images.ManagedImages.Inflated(data, options.Limits.MaxInputBytes), extension);
+                return Image(Images.ManagedImages.Inflated(data, options.Limits.MaxInputBytes), extension, options.Limits.MaxPixels);
             case DocumentFormat.Pdf:
                 return Pdf(data);
         }
@@ -43,10 +43,12 @@ internal static class Inspector
                     OfficeOpenXml(data, info);
                     break;
                 case DocumentFormat.Odt or DocumentFormat.Ods or DocumentFormat.Odp or DocumentFormat.Odg:
-                    using (var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read))
+                    using (var zip = Guard.OpenZip(data))
                         if (Xml(zip, "meta.xml") is { } meta) OpenDocument(meta.Root, info);
                     break;
                 case DocumentFormat.Fodp or DocumentFormat.Fodg:
+                    if (data.Length > Guard.MaxPartBytes)
+                        throw new ResourceLimitExceededException($"Flat OpenDocument file is larger than {Guard.MaxPartBytes >> 20} MB.");
                     using (var stream = new MemoryStream(data, false)) OpenDocument(Guard.LoadXml(stream).Root, info);
                     break;
                 case DocumentFormat.Epub:
@@ -78,15 +80,17 @@ internal static class Inspector
     /// Only the header is read: by the managed readers (PSD, TGA, EPS, RAW, JPEG 2000), else by libvips, which loads lazily,
     /// or Skia's codec, which reads the header on creation.
     /// </summary>
-    private static DocumentInfo Image(byte[] data, string? extension)
+    private static DocumentInfo Image(byte[] data, string? extension, long maxPixels)
     {
-        if (Images.ManagedImages.Size(data, extension) is { } size)
+        if (Images.ManagedImages.Size(data, extension, maxPixels) is { } size)
             return new DocumentInfo(DocumentFormat.Image) { PageCount = 1, Width = size.Width, Height = size.Height };
+        if (Images.SvgLimits.IsSvg(data)) Images.SvgLimits.CheckMarkup(data);
         int width, height;
         try
         {
             Images.VipsInit.Ensure();
             using var image = NetVips.Image.NewFromBuffer(data);
+            if (Images.SvgLimits.IsSvgLoader(image)) Images.SvgLimits.Check(data, image.Width, image.Height);
             (width, height) = (image.Width, image.Height);
             // EXIF orientations 5 to 8 turn the picture a quarter: displayed, it is the other way round
             if (image.GetTypeOf("orientation") != 0 && image.Get("orientation") is int orientation && orientation is >= 5 and <= 8)
@@ -128,7 +132,7 @@ internal static class Inspector
     /// <summary>docProps/core.xml (title, author, dates) and docProps/app.xml (pages or slides as last saved).</summary>
     private static void OfficeOpenXml(byte[] data, DocumentInfo info)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         if (Xml(zip, "docProps/core.xml")?.Root is { } core)
         {
             info.Title = Text(core.Element(Dc + "title")?.Value);
@@ -160,7 +164,7 @@ internal static class Inspector
     /// <summary>The Dublin Core metadata of the package document named by META-INF/container.xml.</summary>
     private static void Epub(byte[] data, DocumentInfo info)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         var container = Xml(zip, "META-INF/container.xml")?.Root;
         var path = container?.Descendants().FirstOrDefault(e => e.Name.LocalName == "rootfile")?.Attribute("full-path")?.Value;
         if (path == null || Xml(zip, path)?.Root is not { } package) return;

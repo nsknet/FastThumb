@@ -103,9 +103,11 @@ internal static class RawPreview
     /// <summary>A JPEG where the structure says, if it is one (a baseline or progressive frame).</summary>
     private static void Add(byte[] data, List<Candidate> candidates, long start, long length)
     {
+        Guard.Check();
         if (start <= 0 || length < 4 || start >= data.Length) return;
         length = Math.Min(length, data.Length - start);
-        if (Frame(data.AsSpan((int)start, (int)length)) is { } size && !candidates.Exists(c => c.Start == start))
+        if (candidates.Exists(c => c.Start == start)) return;
+        if (Frame(data.AsSpan((int)start, (int)length)) is { } size)
             candidates.Add(new((int)start, (int)length, size.Width, size.Height));
     }
 
@@ -148,11 +150,20 @@ internal static class RawPreview
         var at = 2;
         (int, int)? size = null;
         var tables = false;
-        while (at + 4 <= jpeg.Length)
+        var markers = 0;
+        var maxHeader = Math.Min(jpeg.Length, 4 << 20);
+        while (at + 4 <= maxHeader)
         {
+            if ((++markers & 255) == 0) Guard.Check();
+            if (markers > 4096) return null;
             if (jpeg[at] != 0xFF) return null;
             var marker = jpeg[at + 1];
-            if (marker == 0xFF) { at++; continue; }
+            if (marker == 0xFF)
+            {
+                // Skip run of fill bytes in one step.
+                while (at + 1 < maxHeader && jpeg[at + 1] == 0xFF) at++;
+                continue;
+            }
             int length = BinaryPrimitives.ReadUInt16BigEndian(jpeg[(at + 2)..]);
             if (length < 2 || at + 2 + length > jpeg.Length) return null;
             switch (marker)

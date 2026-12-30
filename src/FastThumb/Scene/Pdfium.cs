@@ -11,8 +11,10 @@ namespace FastThumb.Scene;
 internal static class Pdfium
 {
     private const string Dll = "pdfium";
-    private static readonly Lock Gate = new();
+    private static readonly SemaphoreSlim Gate = new(1, 1);
     private static bool _initialised;
+
+    private static void AcquireGate() => Gate.Wait(Guard.Cancellation);
 
 #if NETFRAMEWORK
     static Pdfium() => NativePreload.Load("pdfium.dll");
@@ -78,18 +80,23 @@ internal static class Pdfium
         => RenderPage(pdf, pageIndex, longSide, longSide > 0 ? 0 : 72, ResourceLimits.Default.MaxPixels, out fullWidth, out fullHeight, out pageCount);
 
     [DllImport(Dll)] private static extern int FPDF_GetPageCount(IntPtr document);
+    [DllImport(Dll)] private static extern int FPDFPage_CountObjects(IntPtr page);
+
+    private const int MaxTextPageObjects = 100_000;
 
     public static int PageCount(byte[] pdf)
     {
         var pin = GCHandle.Alloc(pdf, GCHandleType.Pinned);
         try
         {
-            lock (Gate)
+            AcquireGate();
+            try
             {
                 var document = Open(pin, pdf.Length);
                 try { return FPDF_GetPageCount(document); }
                 finally { FPDF_CloseDocument(document); }
             }
+            finally { Gate.Release(); }
         }
         finally { pin.Free(); }
     }
@@ -109,7 +116,8 @@ internal static class Pdfium
         var pin = GCHandle.Alloc(pdf, GCHandleType.Pinned);
         try
         {
-            lock (Gate)
+            AcquireGate();
+            try
             {
                 var document = Open(pin, pdf.Length);
                 try
@@ -122,6 +130,8 @@ internal static class Pdfium
                         if (page == IntPtr.Zero) { texts.Add(""); continue; }
                         try
                         {
+                            if (FPDFPage_CountObjects(page) > MaxTextPageObjects)
+                                throw new ResourceLimitExceededException("The PDF page has too many objects for text extraction.");
                             var textPage = FPDFText_LoadPage(page);
                             if (textPage == IntPtr.Zero) { texts.Add(""); continue; }
                             try
@@ -142,6 +152,7 @@ internal static class Pdfium
                 }
                 finally { FPDF_CloseDocument(document); }
             }
+            finally { Gate.Release(); }
         }
         finally { pin.Free(); }
         return texts;
@@ -165,7 +176,8 @@ internal static class Pdfium
         var pin = GCHandle.Alloc(pdf, GCHandleType.Pinned);
         try
         {
-            lock (Gate)
+            AcquireGate();
+            try
             {
                 var document = Open(pin, pdf.Length);
                 try
@@ -193,6 +205,7 @@ internal static class Pdfium
                 }
                 finally { FPDF_CloseDocument(document); }
             }
+            finally { Gate.Release(); }
         }
         finally { pin.Free(); }
     }
@@ -203,7 +216,8 @@ internal static class Pdfium
         var pin = GCHandle.Alloc(pdf, GCHandleType.Pinned);
         try
         {
-            lock (Gate)
+            AcquireGate();
+            try
             {
                 var document = Open(pin, pdf.Length);
                 try
@@ -220,6 +234,7 @@ internal static class Pdfium
                 }
                 finally { FPDF_CloseDocument(document); }
             }
+            finally { Gate.Release(); }
         }
         finally { pin.Free(); }
     }
@@ -243,7 +258,8 @@ internal static class Pdfium
         var pin = GCHandle.Alloc(pdf, GCHandleType.Pinned);
         try
         {
-            lock (Gate)
+            AcquireGate();
+            try
             {
                 var document = Open(pin, pdf.Length);
                 try
@@ -266,8 +282,15 @@ internal static class Pdfium
                             scale = (float)Math.Sqrt(maxPixels / ((double)widthPt * heightPt));
                             round = v => Math.Floor(v + 1e-3);   // so that the bitmap really holds at most maxPixels
                         }
-                        // a very long, thin page still gets one pixel across
-                        var bitmap = new SKBitmap(new SKImageInfo(Math.Max(1, (int)round(widthPt * scale)), Math.Max(1, (int)round(heightPt * scale)), SKColorType.Bgra8888, SKAlphaType.Premul));
+                        // a very long, thin page still gets one pixel across without exceeding maxPixels
+                        var bw = Math.Max(1, (int)Math.Min(round(widthPt * scale), int.MaxValue));
+                        var bh = Math.Max(1, (int)Math.Min(round(heightPt * scale), int.MaxValue));
+                        if ((long)bw * bh > maxPixels)
+                        {
+                            if (bw >= bh) bw = (int)Math.Max(1, Math.Min(int.MaxValue, maxPixels / bh));
+                            else bh = (int)Math.Max(1, Math.Min(int.MaxValue, maxPixels / bw));
+                        }
+                        var bitmap = new SKBitmap(new SKImageInfo(bw, bh, SKColorType.Bgra8888, SKAlphaType.Premul));
                         // render straight into the Skia pixel buffer: no intermediate copy or encode
                         var target = FPDFBitmap_CreateEx(bitmap.Width, bitmap.Height, FormatBgra, bitmap.GetPixels(), bitmap.RowBytes);
                         try
@@ -294,6 +317,7 @@ internal static class Pdfium
                 }
                 finally { FPDF_CloseDocument(document); }
             }
+            finally { Gate.Release(); }
         }
         finally { pin.Free(); }
     }

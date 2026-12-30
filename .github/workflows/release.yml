@@ -16,6 +16,8 @@ permissions:
 jobs:
   ci:
     uses: ./.github/workflows/ci.yml
+    with:
+      use_native_cache: false
 
   publish:
     needs: ci
@@ -46,7 +48,7 @@ jobs:
       - name: nuget.org login (trusted publishing)
         id: login
         if: vars.NUGET_USER != ''
-        uses: NuGet/login@v1
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
         with:
           user: ${{ vars.NUGET_USER }}
 

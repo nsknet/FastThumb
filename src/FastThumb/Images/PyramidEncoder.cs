@@ -277,16 +277,16 @@ internal static class PyramidEncoder
         {
             VipsInit.Ensure();
             using var vips = picture.WrapNetVips();
-            return new Encoded(vips.WebpsaveBuffer(q: options.Quality, effort: 2), null, picture.Width, picture.Height, ThumbnailFormat.WebP);
+            return new Encoded(VipsInit.RunWithKill(vips, () => vips.WebpsaveBuffer(q: options.Quality, effort: 2)), null, picture.Width, picture.Height, ThumbnailFormat.WebP);
         }
         if (options.Format == ThumbnailFormat.Jpeg && side <= 65500)
         {
             VipsInit.Ensure();
             using var vips = picture.WrapNetVips();
             if (!picture.HasAlpha)
-                return new Encoded(vips.JpegsaveBuffer(q: options.Quality), null, picture.Width, picture.Height, ThumbnailFormat.Jpeg);
+                return new Encoded(VipsInit.RunWithKill(vips, () => vips.JpegsaveBuffer(q: options.Quality)), null, picture.Width, picture.Height, ThumbnailFormat.Jpeg);
             using var flat = vips.Flatten(background: [255]);
-            return new Encoded(flat.JpegsaveBuffer(q: options.Quality), null, picture.Width, picture.Height, ThumbnailFormat.Jpeg);
+            return new Encoded(VipsInit.RunWithKill(flat, () => flat.JpegsaveBuffer(q: options.Quality), vips), null, picture.Width, picture.Height, ThumbnailFormat.Jpeg);
         }
 #if NET8_0_OR_GREATER
         if (useOwned)
@@ -300,7 +300,7 @@ internal static class PyramidEncoder
         VipsInit.Ensure();
         using var vipsPng = picture.WrapNetVips(attachIcc: true);
         var vipsFilter = resolvedFilter == PngFilter.Up ? NetVips.Enums.ForeignPngFilter.Up : NetVips.Enums.ForeignPngFilter.None;
-        return new Encoded(vipsPng.PngsaveBuffer(compression: options.PngCompressionLevel, filter: vipsFilter), null, picture.Width, picture.Height, ThumbnailFormat.Png);
+        return new Encoded(VipsInit.RunWithKill(vipsPng, () => vipsPng.PngsaveBuffer(compression: options.PngCompressionLevel, filter: vipsFilter)), null, picture.Width, picture.Height, ThumbnailFormat.Png);
 #endif
     }
 

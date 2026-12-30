@@ -24,7 +24,7 @@ internal static class XpsReader
 
     public static PagedDocument Read(byte[] data, int? maxPages = null)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         var package = new Package(zip);
         try
         {
@@ -44,11 +44,25 @@ internal static class XpsReader
     /// <summary>The ZIP parts plus the fonts and images already loaded from them (shared by all pages).</summary>
     private sealed class Package(ZipArchive zip)
     {
-        private readonly Dictionary<string, ZipArchiveEntry> _entries = zip.Entries
-            .GroupBy(e => e.FullName.TrimStart('/'), StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, SKTypeface?> _typefaces = new(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, SKImage?> _images = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, ZipArchiveEntry> _entries = BuildEntries(zip);
+        private readonly Dictionary<string, SKTypeface?> _typefaces = new(Guard.SafeOrdinalIgnoreCaseComparer);
+        private readonly Dictionary<string, (SKData Data, int Faces)?> _fontData = new(Guard.SafeOrdinalIgnoreCaseComparer);
+        private readonly Dictionary<string, SKImage?> _images = new(Guard.SafeOrdinalIgnoreCaseComparer);
         private readonly Dictionary<(SKTypeface, float, bool, bool), SKFont> _fonts = [];
+        private long _fontBytes;
+        private const long MaxFontBytes = 64L << 20;
+
+        private static Dictionary<string, ZipArchiveEntry> BuildEntries(ZipArchive archive)
+        {
+            var map = new Dictionary<string, ZipArchiveEntry>(Guard.SafeOrdinalIgnoreCaseComparer);
+            var n = 0;
+            foreach (var e in archive.Entries)
+            {
+                if ((++n & 255) == 0) Guard.Check();
+                map.TryAdd(e.FullName.TrimStart('/'), e);
+            }
+            return map;
+        }
 
         public PagedDocument Document { get; } = new();
 
@@ -56,7 +70,7 @@ internal static class XpsReader
 
         public XElement? Xml(string path) => Bytes(path) is { } bytes ? Guard.LoadXml(new MemoryStream(bytes)).Root : null;
 
-        private readonly Dictionary<string, XElement?> _dictionaries = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, XElement?> _dictionaries = new(Guard.SafeOrdinalIgnoreCaseComparer);
 
         /// <summary>A resource dictionary part, parsed once for all the pages that use it.</summary>
         public XElement? Dictionary(string path) => _dictionaries.TryGetValue(path, out var hit) ? hit : _dictionaries[path] = Xml(path);
@@ -86,8 +100,8 @@ internal static class XpsReader
         public List<string> PagePaths(int limit)
         {
             var pages = new List<string>();
-            var seenPages = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var seenDocs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenPages = new HashSet<string>(Guard.SafeOrdinalIgnoreCaseComparer);
+            var seenDocs = new HashSet<string>(Guard.SafeOrdinalIgnoreCaseComparer);
             var sequence = Xml("_rels/.rels")?.Elements().FirstOrDefault(r => ((string?)r.Attribute("Type") ?? "").EndsWith("/fixedrepresentation", StringComparison.OrdinalIgnoreCase)) is { } start
                 ? Resolve("", (string?)start.Attribute("Target") ?? "") : _entries.Keys.FirstOrDefault(k => k.EndsWith(".fdseq", StringComparison.OrdinalIgnoreCase));
             foreach (var reference in sequence != null ? Xml(sequence)?.Elements().Where(e => e.Name.LocalName == "DocumentReference") ?? [] : [])
@@ -114,15 +128,31 @@ internal static class XpsReader
 
         public SKTypeface? Typeface(string path, int face)
         {
+            if (face < 0 || face > 0xFFFF) return null;
+            if (!_fontData.TryGetValue(path, out var entry))
+            {
+                if (Bytes(path) is { Length: > 32 } bytes)
+                {
+                    if (_fontBytes + bytes.Length > MaxFontBytes) return null;
+                    _fontBytes += bytes.Length;
+                    Deobfuscate(bytes, Path.GetFileNameWithoutExtension(path));
+                    var faces = 1;
+                    if (bytes[0] == 't' && bytes[1] == 't' && bytes[2] == 'c' && bytes[3] == 'f')
+                    {
+                        var count = ((uint)bytes[8] << 24) | ((uint)bytes[9] << 16) | ((uint)bytes[10] << 8) | bytes[11];
+                        faces = (int)Math.Min(count, 0xFFFF);
+                    }
+                    var data = SKData.CreateCopy(bytes);
+                    Document.Own(data);
+                    entry = (data, faces);
+                }
+                _fontData[path] = entry;
+            }
+            if (entry is not var (fontData, faceCount) || face >= faceCount) return null;
             var key = path + "#" + face;
             if (_typefaces.TryGetValue(key, out var hit)) return hit;
-            SKTypeface? typeface = null;
-            if (Bytes(path) is { Length: > 32 } bytes)
-            {
-                Deobfuscate(bytes, Path.GetFileNameWithoutExtension(path));
-                typeface = SKTypeface.FromData(SKData.CreateCopy(bytes), face);
-                if (typeface != null) Document.Own(typeface);
-            }
+            var typeface = SKTypeface.FromData(fontData, face);
+            if (typeface != null) Document.Own(typeface);
             return _typefaces[key] = typeface;
         }
 
@@ -165,7 +195,11 @@ internal static class XpsReader
     /// <summary>Replays one FixedPage into a scene.</summary>
     private sealed class PageReader(Package package, string pagePath)
     {
-        private readonly Dictionary<string, XElement> _resources = new(StringComparer.Ordinal);
+        private const int MaxPagePathPoints = 500_000;
+        private readonly Dictionary<string, XElement> _resources = new(Guard.SafeOrdinalComparer);
+        private readonly Dictionary<object, SKPath?> _geometries = new();
+        private readonly Dictionary<(SKPath, SKMatrix), SKPath> _transformed = new();
+        private int _totalPathPoints;
         private PageScene _scene = null!;
 
         public PageScene Render(XElement page)
@@ -195,7 +229,7 @@ internal static class XpsReader
             }
         }
 
-        private readonly HashSet<string> _collected = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _collected = new(Guard.SafeOrdinalIgnoreCaseComparer);
 
         private readonly Dictionary<XElement, string> _remoteBase = [];
 
@@ -334,7 +368,14 @@ internal static class XpsReader
 
         private void DrawPath(XElement element, SKMatrix matrix, float opacity)
         {
-            using var local = Geometry(Property(element, "Data"));
+            var data = Property(element, "Data");
+            if (data == null) return;
+            if (!_geometries.TryGetValue(data, out var local))
+            {
+                local = Geometry(data);
+                if (local != null) package.Document.Own(local);
+                _geometries[data] = local;
+            }
             if (local == null || local.IsEmpty) return;
             var (fill, imageBrush) = Brush(Property(element, "Fill"), opacity);
             var (stroke, _) = Brush(Property(element, "Stroke"), opacity);
@@ -351,8 +392,15 @@ internal static class XpsReader
                 }
             }
             if (fill == null && stroke == null) return;
-            var path = package.Document.Own(new SKPath(local));
-            path.Transform(matrix);
+            _totalPathPoints += local.PointCount;
+            if (_totalPathPoints > MaxPagePathPoints)
+                throw new ResourceLimitExceededException("The page path geometry is too complex.");
+            if (!_transformed.TryGetValue((local, matrix), out var path))
+            {
+                path = package.Document.Own(new SKPath(local));
+                path.Transform(matrix);
+                if (_transformed.Count < 4096) _transformed[(local, matrix)] = path;
+            }
             var strokeWidth = Number(element, "StrokeThickness", 1) * ScaleOf(matrix);
             _scene.Path(path, fill, stroke, strokeWidth > 0 && double.IsFinite(strokeWidth) ? strokeWidth : 0);
         }
@@ -361,7 +409,9 @@ internal static class XpsReader
         {
             var uri = (string?)element.Attribute("FontUri");
             if (uri == null) return;
-            var face = uri.IndexOf('#') is var hash and >= 0 && int.TryParse(uri.AsSpan(hash + 1), out var index) ? index : 0;
+            var face = uri.IndexOf('#') is var hash and >= 0
+                && int.TryParse(uri.AsSpan(hash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                && index <= 0xFFFF ? index : 0;
             var typeface = package.Typeface(Package.Resolve(BaseOf(element), uri), face);
             if (typeface == null) return;
             var em = Number(element, "FontRenderingEmSize", 12);
@@ -421,12 +471,14 @@ internal static class XpsReader
                 character += Math.Max(1, clusterCharacters);
             }
             if (glyphs.Count == 0) return;
+            Guard.ConsumeWork(glyphs.Count * 4L);
 
-            var natural = font.GetGlyphWidths(glyphs.ToArray());   // at the scaled size
+            var glyphArr = glyphs.ToArray();
+            var natural = font.GetGlyphWidths(glyphArr);   // at the scaled size
             var origin = new SKPoint(Number(element, "OriginX", 0), Number(element, "OriginY", 0));
-            var positions = new SKPoint[glyphs.Count];
+            var positions = new SKPoint[glyphArr.Length];
             var pen = origin.X;
-            for (var i = 0; i < glyphs.Count; i++)
+            for (var i = 0; i < glyphArr.Length; i++)
             {
                 var advance = explicitAdvance[i] ?? (scale > 0 && double.IsFinite(scale) ? natural[i] / scale : 0);
                 if (rightToLeft) pen -= advance;
@@ -434,13 +486,18 @@ internal static class XpsReader
                 if (!rightToLeft) pen += advance;
             }
 
-            // the PDF sink places a run by its first glyph only, so a run ends wherever spacing departs from the font's own
-            var first = 0;
-            for (var i = 1; i <= glyphs.Count; i++)
+            // keep one retained op per run (chunked at 4,096 glyphs) rather than one op per glyph; PdfSink splits spacing departures on the fly using the already-measured natural widths
+            const int MaxRunChunk = 4096;
+            var sourceStr = new string(source.ToArray());
+            if (glyphArr.Length <= MaxRunChunk)
             {
-                if (i < glyphs.Count && Math.Abs(positions[i].X - (positions[i - 1].X + natural[i - 1])) < 0.1f && Math.Abs(positions[i].Y - positions[i - 1].Y) < 0.05f) continue;
-                _scene.Text(font, glyphs.GetRange(first, i - first).ToArray(), positions.AsSpan(first, i - first).ToArray(), color, new string(source.GetRange(first, i - first).ToArray()));
-                first = i;
+                _scene.Text(font, glyphArr, positions, color, sourceStr, natural);
+                return;
+            }
+            for (var start = 0; start < glyphArr.Length; start += MaxRunChunk)
+            {
+                var len = Math.Min(MaxRunChunk, glyphArr.Length - start);
+                _scene.Text(font, glyphArr.AsSpan(start, len).ToArray(), positions.AsSpan(start, len).ToArray(), color, sourceStr.Substring(start, len), natural.AsSpan(start, len).ToArray());
             }
         }
     }

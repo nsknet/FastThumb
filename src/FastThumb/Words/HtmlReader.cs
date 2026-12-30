@@ -20,26 +20,30 @@ internal static class HtmlReader
 
     public static IPageSource ReadEpub(byte[] data)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        const long MaxEpubHtmlBytes = 32L << 20;
+        using var zip = Guard.OpenZip(data);
         Dictionary<string, ZipArchiveEntry>? ignoringCase = null;   // built once: a scan per missing name is quadratic
-        byte[]? Bytes(string name)
+        byte[]? Bytes(string name, long maxBytes = Guard.MaxPartBytes)
         {
             if (zip.GetEntry(name) is not { } entry)
             {
                 if (ignoringCase == null)
                 {
-                    ignoringCase = new Dictionary<string, ZipArchiveEntry>(StringComparer.OrdinalIgnoreCase);
-                    foreach (var e in zip.Entries) ignoringCase.TryAdd(e.FullName, e);
+                    ignoringCase = new Dictionary<string, ZipArchiveEntry>(Guard.SafeOrdinalIgnoreCaseComparer);
+                    foreach (var e in zip.Entries) ignoringCase.TryAdd(NormalizeEpubPath(e.FullName), e);
                 }
-                if (!ignoringCase.TryGetValue(name, out entry)) return null;
+                if (!ignoringCase.TryGetValue(NormalizeEpubPath(name), out entry)) return null;
             }
-            return Guard.ReadAll(entry);
+            using var limited = Guard.Limit(entry.Open(), maxBytes, entry.FullName);
+            using var buffer = new MemoryStream();
+            limited.CopyTo(buffer);
+            return buffer.ToArray();
         }
 
-        var container = Bytes("META-INF/container.xml") ?? throw new InvalidDataException("EPUB container not found");
+        var container = Bytes("META-INF/container.xml", 4L << 20) ?? throw new InvalidDataException("EPUB container not found");
         var opfPath = (string?)Guard.ParseXml(FormatDetector.Decode(container, null)).Descendants().FirstOrDefault(e => e.Name.LocalName == "rootfile")?.Attribute("full-path")
                       ?? throw new InvalidDataException("EPUB package document not found");
-        var opf = Guard.ParseXml(FormatDetector.Decode(Bytes(opfPath) ?? throw new InvalidDataException("EPUB package document missing"), null)).Root!;
+        var opf = Guard.ParseXml(FormatDetector.Decode(Bytes(opfPath, 32L << 20) ?? throw new InvalidDataException("EPUB package document missing"), null)).Root!;
         var folder = opfPath.Contains('/') ? opfPath[..(opfPath.LastIndexOf('/') + 1)] : "";
         var manifest = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var item in opf.Descendants().Where(e => e.Name.LocalName == "item"))
@@ -47,13 +51,43 @@ internal static class HtmlReader
                 manifest.TryAdd(itemId, itemHref);
 
         var blocks = new List<Block>();
-        var included = new HashSet<string>(StringComparer.Ordinal);   // a spine may name one chapter any number of times: read once
+        var included = new HashSet<string>(Guard.SafeOrdinalIgnoreCaseComparer);   // canonical path: a chapter is read at most once
+        long htmlBudget = MaxEpubHtmlBytes;
+        var budget = new ParserBudget();
         foreach (var reference in opf.Descendants().Where(e => e.Name.LocalName == "itemref"))
         {
-            if ((string?)reference.Attribute("idref") is not { } id || !manifest.TryGetValue(id, out var href) || !included.Add(href)) continue;
-            if (Bytes(folder + Uri.UnescapeDataString(href)) is { } chapter) blocks.AddRange(new Parser().Parse(FormatDetector.DecodeHtml(chapter)));
+            Guard.Check();
+            if (htmlBudget <= 0 || budget.Exhausted) break;
+            if ((string?)reference.Attribute("idref") is not { } id || !manifest.TryGetValue(id, out var href)) continue;
+            var stripped = StripQueryFragment(href);
+            string unescaped;
+            try { unescaped = Uri.UnescapeDataString(stripped); } catch (UriFormatException) { unescaped = stripped; }
+            var resolved = NormalizeEpubPath(unescaped.StartsWith('/') ? unescaped : folder + unescaped);
+            if (!included.Add(resolved)) continue;
+            if (Bytes(resolved, Math.Min(htmlBudget, Guard.MaxPartBytes)) is { } chapter)
+            {
+                htmlBudget -= chapter.Length;
+                blocks.AddRange(new Parser(budget).Parse(FormatDetector.DecodeHtml(chapter)));
+            }
         }
         return new StaticSource(PageSetup.Default, blocks);
+    }
+
+    private static string StripQueryFragment(string href)
+    {
+        var cut = href.IndexOfAny(['#', '?']);
+        return cut >= 0 ? href[..cut] : href;
+    }
+
+    private static string NormalizeEpubPath(string path)
+    {
+        var parts = new List<string>();
+        foreach (var piece in path.Replace('\\', '/').TrimStart('/').Split('/'))
+        {
+            if (piece == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); }
+            else if (piece != "." && piece.Length > 0) parts.Add(piece);
+        }
+        return string.Join('/', parts);
     }
 
     /// <summary>The value of a part's Content-Type header (first line only), or null.</summary>
@@ -147,7 +181,16 @@ internal static class HtmlReader
 
     private sealed class TableBuilder { public Table Table = new(); public Row? Row; public Cell? Cell; public List<float> Hints = []; public bool HintsDone; }
 
-    private sealed class Parser
+    private sealed class ParserBudget
+    {
+        public const int MaxBlocks = 50_000;
+        public const int MaxInlines = 250_000;
+        public const int MaxTableCells = 50_000;
+        public int Blocks, Inlines, Cells;
+        public bool Exhausted => Blocks >= MaxBlocks || Inlines >= MaxInlines || Cells >= MaxTableCells;
+    }
+
+    private sealed class Parser(ParserBudget? budget = null)
     {
         private static readonly HashSet<string> BlockTags = new(StringComparer.Ordinal)
         {
@@ -159,7 +202,10 @@ internal static class HtmlReader
 
         // open elements; past this depth further start tags are ignored (their text goes to the element that is open)
         private const int MaxDepth = 512;
+        private readonly ParserBudget _budget = budget ?? new ParserBudget();
         private readonly List<Frame> _frames = [new Frame { Tag = "#root" }];
+        private readonly Dictionary<string, int> _openCounts = new(StringComparer.Ordinal);
+        private int _openListItems;
         private readonly Stack<List<Block>> _targets = new();
         private readonly Stack<TableBuilder> _tables = new();
         private Paragraph? _paragraph;
@@ -167,13 +213,30 @@ internal static class HtmlReader
 
         private Frame Top => _frames[^1];
 
+        private void PushFrame(Frame frame)
+        {
+            _frames.Add(frame);
+            _openCounts[frame.Tag] = _openCounts.GetValueOrDefault(frame.Tag) + 1;
+            if (frame.ListItem) _openListItems++;
+        }
+
+        private void PopFrame(int index)
+        {
+            var frame = _frames[index];
+            _frames.RemoveAt(index);
+            var n = _openCounts.GetValueOrDefault(frame.Tag) - 1;
+            if (n <= 0) _openCounts.Remove(frame.Tag); else _openCounts[frame.Tag] = n;
+            if (frame.ListItem) _openListItems--;
+        }
+
         public List<Block> Parse(string html)
         {
             var root = new List<Block>();
             _targets.Push(root);
             var at = 0;
-            while (at < html.Length)
+            while (at < html.Length && !_budget.Exhausted)
             {
+                Guard.ConsumeWork();
                 var open = html.IndexOf('<', at);
                 if (open < 0) { Text(html[at..]); break; }
                 if (open > at) Text(html[at..open]);
@@ -243,7 +306,16 @@ internal static class HtmlReader
 
         private void OpenTag(string name, Dictionary<string, string> attributes, bool selfClosed)
         {
-            if (name == "br") { Paragraph().Inlines.Add(new BreakInline { Props = Top.Run }); _lastWasSpace = true; return; }
+            if (name == "br")
+            {
+                if (_budget.Inlines < ParserBudget.MaxInlines)
+                {
+                    _budget.Inlines++;
+                    Paragraph().Inlines.Add(new BreakInline { Props = Top.Run });
+                }
+                _lastWasSpace = true;
+                return;
+            }
 
             // implied end tags: a new <p> ends an open <p>, a new <li> the previous one, and so on
             switch (name)
@@ -270,7 +342,7 @@ internal static class HtmlReader
                 case "u" or "ins": frame.Run.Underline = true; break;
                 case "a": if (attributes.ContainsKey("href")) { frame.Run.Underline = true; frame.Run.Color = new SkiaSharp.SKColor(0xFF0000EE); } break;
                 case "center": frame.Align = Align.Center; break;
-                case "p" or "blockquote": frame.Spaced = true; if (name == "blockquote") frame.Indent += 30; break;
+                case "p" or "blockquote": frame.Spaced = true; if (name == "blockquote") frame.Indent = Math.Min(frame.Indent + 30, 1440f); break;
                 case "pre": frame.Spaced = true; frame.Pre = true; frame.Run.Font = "Courier New"; frame.Run.Size = 10; break;
                 case "code" or "tt" or "kbd": frame.Run.Font = "Courier New"; break;
                 case "h1" or "h2" or "h3" or "h4" or "h5" or "h6":
@@ -278,15 +350,16 @@ internal static class HtmlReader
                     frame.Run.Bold = true;
                     frame.Run.Size = name[1] switch { '1' => 24, '2' => 18, '3' => 14, '4' => 12, '5' => 10, _ => 8 };
                     break;
-                case "ul" or "ol": frame.Indent += 30; frame.Ordered = name == "ol"; frame.Counter = 0; break;
+                case "ul" or "ol": frame.Indent = Math.Min(frame.Indent + 30, 1440f); frame.Ordered = name == "ol"; frame.Counter = 0; break;
                 case "li":
-                    var list = _frames.LastOrDefault(f => f.Tag is "ul" or "ol");
+                    var list = _openCounts.GetValueOrDefault("ul") > 0 || _openCounts.GetValueOrDefault("ol") > 0
+                        ? _frames.LastOrDefault(f => f.Tag is "ul" or "ol") : null;
                     frame.ListItem = true;
                     frame.Bullet = list is { Ordered: true } ? $"{++list.Counter}. " : "•  ";
                     break;
                 case "th": frame.Run.Bold = true; frame.Align = Align.Center; break;
                 case "font":
-                    if (attributes.TryGetValue("face", out var face) && face.Length > 0) frame.Run.Font = face.Split(',')[0].Trim(' ', '\'', '"');
+                    if (attributes.TryGetValue("face", out var face) && face.Length > 0) frame.Run.Font = Guard.ClampFontName(face.Split(',')[0].Trim(' ', '\'', '"'));
                     if (attributes.TryGetValue("color", out var fontColor) && FormatDetector.Color(fontColor) is { } parsed) frame.Run.Color = parsed;
                     if (attributes.TryGetValue("size", out var fontSize) && int.TryParse(fontSize.TrimStart('+'), out var step))
                         frame.Run.Size = Math.Clamp(fontSize.StartsWith('+') || fontSize.StartsWith('-') ? 3 + step : step, 1, 7) switch { 1 => 7.5f, 2 => 10, 3 => 12, 4 => 13.5f, 5 => 18, 6 => 24, _ => 36 };
@@ -311,27 +384,30 @@ internal static class HtmlReader
                 case "td" or "th" when _tables.Count > 0:
                     var table = _tables.Peek();
                     if (table.Cell != null) { _targets.Pop(); (table.Row ??= new Row()).Cells.Add(table.Cell); table.Cell = null; }
+                    _budget.Cells++;
                     table.Row ??= new Row();
                     table.Cell = new Cell { Span = attributes.TryGetValue("colspan", out var span) && int.TryParse(span, out var count) ? Math.Clamp(count, 1, 64) : 1 };
                     if (HasBorderStyle(attributes.GetValueOrDefault("style")))
                         table.Cell.Borders = new Borders { Top = true, Left = true, Bottom = true, Right = true };
-                    if (!table.HintsDone)
+                    if (!table.HintsDone && table.Hints.Count < Cell.MaxSpan)
                     {
                         // column width hints from the first row: "width" attribute or style, in px or %
                         var hint = attributes.TryGetValue("width", out var width) ? width : StyleValue(attributes.GetValueOrDefault("style"), "width");
                         float value = 0;
-                        if (hint != null && float.TryParse(hint.Trim().TrimEnd('%', 'p', 'x', 't'), NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) value = number;
-                        for (var i = 0; i < table.Cell.Span; i++) table.Hints.Add(value / table.Cell.Span);
+                        if (hint != null && float.TryParse(hint.Trim().TrimEnd('%', 'p', 'x', 't'), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number)) value = number;
+                        var add = Math.Min(table.Cell.Span, Cell.MaxSpan - table.Hints.Count);
+                        for (var i = 0; i < add; i++) table.Hints.Add(value / table.Cell.Span);
                     }
                     _targets.Push(table.Cell.Blocks);
                     break;
             }
-            _frames.Add(frame);
+            PushFrame(frame);
             if (selfClosed) CloseTag(name);
         }
 
         private void ClosePending(string tag, string[] stopAt)
         {
+            if (_openCounts.GetValueOrDefault(tag) == 0) return;
             for (var i = _frames.Count - 1; i > 0; i--)
             {
                 if (_frames[i].Tag == tag) { CloseTag(tag); return; }
@@ -341,13 +417,14 @@ internal static class HtmlReader
 
         private void CloseTag(string name)
         {
+            if (_openCounts.GetValueOrDefault(name) == 0) { if (BlockTags.Contains(name)) EndParagraph(); return; }
             var index = _frames.FindLastIndex(f => f.Tag == name);
             if (index <= 0) { if (BlockTags.Contains(name)) EndParagraph(); return; }
             for (var i = _frames.Count - 1; i >= index; i--)
             {
                 var tag = _frames[i].Tag;
                 if (BlockTags.Contains(tag)) EndParagraph();
-                _frames.RemoveAt(i);
+                PopFrame(i);
                 if (_tables.Count == 0) continue;
                 var table = _tables.Peek();
                 switch (tag)
@@ -371,6 +448,7 @@ internal static class HtmlReader
                         var total = table.Hints.Sum();
                         if (table.Hints.Count == columns && table.Hints.All(h => h > 0))
                             for (var c = 0; c < columns; c++) table.Table.Grid[c] = table.Hints[c] / total; // fractions of the available width
+                        _budget.Blocks++;
                         _targets.Peek().Add(table.Table);
                         break;
                 }
@@ -416,12 +494,16 @@ internal static class HtmlReader
                     case "text-decoration" or "text-decoration-line": frame.Run.Underline = lower.Contains("underline"); break;
                     case "color": frame.Run.Color = FormatDetector.Color(value) ?? frame.Run.Color; break;
                     case "text-align": frame.Align = ParseAlign(value) ?? frame.Align; break;
-                    case "font-family": if (value.Length > 0) frame.Run.Font = value.Split(',')[0].Trim(' ', '\'', '"'); break;
-                    case "margin-left" or "padding-left": frame.Indent += FormatDetector.Length(value) ?? 0; break;
+                    case "font-family": if (value.Length > 0) frame.Run.Font = Guard.ClampFontName(value.Split(',')[0].Trim(' ', '\'', '"')); break;
+                    case "margin-left" or "padding-left":
+                        if (FormatDetector.Length(value) is { } ml && double.IsFinite(ml)) frame.Indent = Math.Clamp(frame.Indent + ml, 0f, 1440f);
+                        break;
                     case "font-size":
-                        if (lower.EndsWith("em") && float.TryParse(lower[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var em)) frame.Run.Size = parentSize * em;
-                        else if (lower.EndsWith('%') && float.TryParse(lower[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var percent)) frame.Run.Size = parentSize * percent / 100;
-                        else frame.Run.Size = FormatDetector.Length(value) ?? frame.Run.Size;
+                        float sz;
+                        if (lower.EndsWith("em") && float.TryParse(lower[..^2], NumberStyles.Float, CultureInfo.InvariantCulture, out var em)) sz = parentSize * em;
+                        else if (lower.EndsWith('%') && float.TryParse(lower[..^1], NumberStyles.Float, CultureInfo.InvariantCulture, out var percent)) sz = parentSize * percent / 100;
+                        else sz = FormatDetector.Length(value) ?? frame.Run.Size;
+                        if (double.IsFinite(sz) && sz > 0) frame.Run.Size = Math.Clamp(sz, 1f, 1000f);
                         break;
                 }
             }
@@ -435,7 +517,7 @@ internal static class HtmlReader
             var props = new ParaProps { Align = Top.Align, IndentLeft = Top.Indent, AutoBefore = spaced, AutoAfter = spaced };
             _paragraph = new Paragraph { Props = props, MarkProps = Top.Run };
             _lastWasSpace = true;
-            var item = _frames.LastOrDefault(f => f.ListItem);
+            var item = _openListItems > 0 ? _frames.LastOrDefault(f => f.ListItem) : null;
             if (item is { Bullet: not null })
             {
                 props.FirstLine = -14;
@@ -449,25 +531,26 @@ internal static class HtmlReader
         {
             if (_paragraph == null) return;
             if (_paragraph.Inlines.Count > 0 && _paragraph.Inlines[^1] is TextInline { Text: " " }) _paragraph.Inlines.RemoveAt(_paragraph.Inlines.Count - 1);
-            if (_paragraph.Inlines.Count > 0) _targets.Peek().Add(_paragraph);
+            if (_paragraph.Inlines.Count > 0) { _budget.Blocks++; _targets.Peek().Add(_paragraph); }
             _paragraph = null;
             _lastWasSpace = true;
         }
 
         private void Text(string raw)
         {
-            if (raw.Length == 0) return;
+            if (raw.Length == 0 || _budget.Exhausted) return;
             // text directly inside table structure (between rows/cells) is not rendered
             if (Top.Tag is "table" or "tr" or "tbody" or "thead" or "tfoot" && string.IsNullOrWhiteSpace(raw)) return;
             var text = WebUtility.HtmlDecode(raw);
             if (Top.Pre)
             {
                 var lines = text.Split('\n');
-                for (var i = 0; i < lines.Length; i++)
+                for (var i = 0; i < lines.Length && !_budget.Exhausted; i++)
                 {
-                    if (i > 0) Paragraph().Inlines.Add(new BreakInline { Props = Top.Run });
+                    if ((i & 255) == 0) Guard.Check();
+                    if (i > 0) { _budget.Inlines++; Paragraph().Inlines.Add(new BreakInline { Props = Top.Run }); }
                     var line = lines[i].TrimEnd('\r');
-                    if (line.Length > 0) Paragraph().Inlines.Add(new TextInline { Props = Top.Run, Text = line });
+                    if (line.Length > 0) { _budget.Inlines++; Guard.ConsumeTextChars(line.Length); Paragraph().Inlines.Add(new TextInline { Props = Top.Run, Text = line }); }
                 }
                 return;
             }
@@ -488,6 +571,8 @@ internal static class HtmlReader
                 }
             }
             if (collapsed.Length == 0 || (collapsed.Length == 1 && collapsed[0] == ' ' && _paragraph == null)) return;
+            _budget.Inlines++;
+            Guard.ConsumeTextChars(collapsed.Length);
             Paragraph().Inlines.Add(new TextInline { Props = Top.Run, Text = collapsed.ToString() });
             _lastWasSpace = collapsed[^1] == ' ';
         }

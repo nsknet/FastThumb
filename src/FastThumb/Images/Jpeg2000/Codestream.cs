@@ -76,6 +76,9 @@ internal sealed class Codestream
     public byte[] Data => _data;
 
     public const int MaxTiles = 65535;
+    public const int MaxComponents = 16;
+    public const int MaxPocEntries = 64;
+    public const int MaxTileParts = 65536;
 
     /// <summary>Only SIZ: the size on the reference grid and the components.</summary>
     public static Codestream Header(byte[] data, int start, int end)
@@ -95,7 +98,7 @@ internal sealed class Codestream
         var stream = Header(data, start, end);
         var at = start + 2;
         stream.Segment(ref at, end);                                       // SIZ again
-        var main = new Pieces(stream.Components.Length);
+        var main = new Pieces();
         while (true)
         {
             Guard.Check();
@@ -106,15 +109,18 @@ internal sealed class Codestream
             stream.Read(main, marker, stream.Content(segment), segment.Start);
         }
         if (main.Cod == null || main.Qcd == null) throw new InvalidDocumentException("The JPEG 2000 main header has no COD or QCD marker.");
+        var mainParams = stream.Resolve(main, null);
 
         // PPM: the packet headers of every tile-part, in codestream order, each run preceded by its length (Nppm)
         var packed = main.Packed.Count == 0 ? null : Concatenate(data, main.Packed);
         var packedAt = 0;
 
         // tile-parts: SOT, the tile-part header, SOD, packet data up to the length SOT gives
+        var tileParts = 0;
         while (at + 12 <= end && BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(at)) == 0xFF90)
         {
             Guard.Check();
+            if (++tileParts > MaxTileParts) throw new ResourceLimitExceededException("The JPEG 2000 codestream has too many tile-parts.");
             var sot = at;
             var segment = stream.Content(stream.Segment(ref at, end).Content);
             if (segment.Length < 8) throw new InvalidDocumentException("A JPEG 2000 SOT marker is too short.");
@@ -123,7 +129,7 @@ internal sealed class Codestream
             if (tile >= stream.TilesAcross * stream.TilesDown) throw new InvalidDocumentException($"A JPEG 2000 tile-part names tile {tile}, past the last one.");
             var partEnd = length == 0 ? end : (int)Math.Min(end, sot + (long)length);
             if (partEnd <= at) break;
-            var own = new Pieces(stream.Components.Length);
+            var own = new Pieces();
             while (at + 2 <= partEnd && BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(at)) != 0xFF93)
             {
                 if (Reserved(data, at)) { at += 2; continue; }
@@ -133,11 +139,26 @@ internal sealed class Codestream
             at += 2;                                                        // SOD
             if (!stream.Tiles.TryGetValue(tile, out var entry))
             {
-                // the coding markers of a tile are in its first tile-part; progression changes may follow in later ones
-                entry = new Tile(stream.Resolve(main, own));
+                // Share the resolved main-header parameters whenever the tile has no overrides of its own.
+                var tileParams = own.HasOverrides ? stream.Resolve(main, own) : mainParams;
+                entry = new Tile(tileParams);
                 stream.Tiles[tile] = entry;
             }
-            else entry.Parameters.Changes.AddRange(own.Changes);
+            else if (own.Changes.Count > 0)
+            {
+                if (ReferenceEquals(entry.Parameters, mainParams))
+                {
+                    // Copy-on-write if a later tile-part adds tile-specific POC entries.
+                    var copy = stream.Resolve(main, own);
+                    copy.Changes = [.. mainParams.Changes];
+                    entry = new Tile(copy) { Headers = entry.Headers };
+                    entry.Parts.AddRange(stream.Tiles[tile].Parts);
+                    stream.Tiles[tile] = entry;
+                }
+                if (entry.Parameters.Changes.Count + own.Changes.Count > MaxPocEntries)
+                    throw new ResourceLimitExceededException("The JPEG 2000 tile declares too many progression order changes.");
+                entry.Parameters.Changes.AddRange(own.Changes);
+            }
             if (packed != null && packedAt + 4 <= packed.Length)
             {
                 var count = (int)Math.Min(BinaryPrimitives.ReadUInt32BigEndian(packed.AsSpan(packedAt)), (uint)(packed.Length - packedAt - 4));
@@ -198,6 +219,8 @@ internal sealed class Codestream
         if (width > int.MaxValue / 2 || height > int.MaxValue / 2 || x0 >= width || y0 >= height || tileWidth == 0 || tileHeight == 0
             || tileX0 > x0 || tileY0 > y0 || tileX0 + tileWidth <= x0 || tileY0 + tileHeight <= y0 || count is 0 or > 16384 || s.Length < 36 + 3 * count)
             throw new InvalidDocumentException("The JPEG 2000 SIZ marker is not valid.");
+        if (count > MaxComponents)
+            throw new ResourceLimitExceededException($"The JPEG 2000 image declares {count} components, more than {MaxComponents} supported.");
         (Width, Height, X0, Y0) = ((int)width, (int)height, (int)x0, (int)y0);
         (TileWidth, TileHeight, TileX0, TileY0) = ((int)Math.Min(tileWidth, int.MaxValue / 2), (int)Math.Min(tileHeight, int.MaxValue / 2), (int)tileX0, (int)tileY0);
         long across = Geometry.CeilDiv(width - tileX0, TileWidth), down = Geometry.CeilDiv(height - tileY0, TileHeight);
@@ -213,16 +236,17 @@ internal sealed class Codestream
         }
     }
 
-    /// <summary>The coding markers of one header, before the precedence rules are applied.</summary>
-    private sealed class Pieces(int components)
+    /// <summary>The coding markers of one header, before the precedence rules are applied (sparse: zero per-component arrays when unused).</summary>
+    private sealed class Pieces
     {
         public (int Progression, int Layers, bool Transform, bool Sop, bool Eph, CodingStyle Style)? Cod;
-        public readonly CodingStyle?[] Coc = new CodingStyle?[components];
+        public Dictionary<int, CodingStyle>? Coc;
         public Quantization? Qcd;
-        public readonly Quantization?[] Qcc = new Quantization?[components];
-        public readonly int?[] Roi = new int?[components];
+        public Dictionary<int, Quantization>? Qcc;
+        public Dictionary<int, int>? Roi;
         public readonly List<(int Rs, int Cs, int Le, int Re, int Ce, int Progression)> Changes = [];
         public readonly List<(int Index, int Start, int Length)> Packed = [];
+        public bool HasOverrides => Cod != null || Coc != null || Qcd != null || Qcc != null || Roi != null || Changes.Count > 0;
     }
 
     /// <summary>One marker segment of a header; <paramref name="start"/> is where its content is in the file.</summary>
@@ -251,7 +275,7 @@ internal sealed class Codestream
                     var rest = s;
                     var c = ComponentIndex(ref rest);
                     if (rest.Length < 1) throw new InvalidDocumentException("A JPEG 2000 COC marker is too short.");
-                    pieces.Coc[c] = Style(rest[1..], (rest[0] & 1) != 0);
+                    (pieces.Coc ??= [])[c] = Style(rest[1..], (rest[0] & 1) != 0);
                     break;
                 }
             case 0xFF5C:                                                     // QCD
@@ -261,7 +285,7 @@ internal sealed class Codestream
                 {
                     var rest = s;
                     var c = ComponentIndex(ref rest);
-                    pieces.Qcc[c] = Quantize(rest);
+                    (pieces.Qcc ??= [])[c] = Quantize(rest);
                     break;
                 }
             case 0xFF5E:                                                     // RGN
@@ -269,7 +293,7 @@ internal sealed class Codestream
                     var rest = s;
                     var c = ComponentIndex(ref rest);
                     if (rest.Length < 2 || rest[0] != 0) throw new UnsupportedFormatException("This JPEG 2000 region of interest style is not supported.");
-                    pieces.Roi[c] = rest[1];
+                    (pieces.Roi ??= [])[c] = rest[1];
                     break;
                 }
             case 0xFF5F:                                                     // POC
@@ -277,6 +301,8 @@ internal sealed class Codestream
                     var size = wide ? 9 : 7;
                     for (var at = 0; at + size <= s.Length; at += size)
                     {
+                        if (pieces.Changes.Count >= MaxPocEntries)
+                            throw new ResourceLimitExceededException("The JPEG 2000 codestream declares too many progression order changes.");
                         var e = s[at..];
                         int cs = wide ? BinaryPrimitives.ReadUInt16BigEndian(e[1..]) : e[1];
                         var rest = e[(wide ? 3 : 2)..];
@@ -345,9 +371,9 @@ internal sealed class Codestream
     }
 
     /// <summary>Tile COC, then tile COD, then main COC, then main COD (A.6.1); the same for QCC and QCD.</summary>
-    private TileParameters Resolve(Pieces main, Pieces tile)
+    private TileParameters Resolve(Pieces main, Pieces? tile)
     {
-        var cod = tile.Cod ?? main.Cod!.Value;
+        var cod = tile?.Cod ?? main.Cod!.Value;
         var parameters = new TileParameters
         {
             Progression = cod.Progression,
@@ -358,15 +384,26 @@ internal sealed class Codestream
             Styles = new CodingStyle[Components.Length],
             Quantizations = new Quantization[Components.Length],
             RoiShift = new int[Components.Length],
-            Changes = [.. tile.Changes.Count > 0 ? tile.Changes : main.Changes],
+            Changes = [.. tile is { Changes.Count: > 0 } ? tile.Changes : main.Changes],
         };
         if (parameters.Progression > 4) throw new InvalidDocumentException("The JPEG 2000 progression order is not valid.");
         if (parameters.Layers == 0) throw new InvalidDocumentException("The JPEG 2000 image declares no quality layer.");
         for (var c = 0; c < Components.Length; c++)
         {
-            parameters.Styles[c] = (tile.Coc[c] ?? tile.Cod?.Style ?? main.Coc[c] ?? main.Cod!.Value.Style).Clone();
-            parameters.Quantizations[c] = tile.Qcc[c] ?? tile.Qcd ?? main.Qcc[c] ?? main.Qcd!;
-            parameters.RoiShift[c] = tile.Roi[c] ?? main.Roi[c] ?? 0;
+            CodingStyle? coc = null;
+            if (tile?.Coc != null) tile.Coc.TryGetValue(c, out coc);
+            if (coc == null && tile?.Cod == null && main.Coc != null) main.Coc.TryGetValue(c, out coc);
+            parameters.Styles[c] = (coc ?? tile?.Cod?.Style ?? main.Cod!.Value.Style).Clone();
+
+            Quantization? qcc = null;
+            if (tile?.Qcc != null) tile.Qcc.TryGetValue(c, out qcc);
+            if (qcc == null && tile?.Qcd == null && main.Qcc != null) main.Qcc.TryGetValue(c, out qcc);
+            parameters.Quantizations[c] = qcc ?? tile?.Qcd ?? main.Qcd!;
+
+            var roi = 0;
+            if (tile?.Roi != null && tile.Roi.TryGetValue(c, out var tr)) roi = tr;
+            else if (main.Roi != null && main.Roi.TryGetValue(c, out var mr)) roi = mr;
+            parameters.RoiShift[c] = roi;
         }
         return parameters;
     }

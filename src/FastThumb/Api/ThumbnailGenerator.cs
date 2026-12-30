@@ -225,7 +225,12 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
         using var deadline = timeout is { } limit ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken) : null;
         if (timeout is { } after) deadline!.CancelAfter(after);
         var previous = Guard.Cancellation;
+        var previousDeadline = Guard.DeadlineTicks;
         Guard.Cancellation = deadline?.Token ?? cancellationToken;
+        Guard.DeadlineTicks = timeout is { } limitSpan
+            ? started + (long)(limitSpan.TotalSeconds * System.Diagnostics.Stopwatch.Frequency)
+            : 0;
+        using var budget = Guard.EnterBudget();
         try
         {
             var result = work();
@@ -247,7 +252,11 @@ public sealed class ThumbnailGenerator : IThumbnailGenerator
             if (ReferenceEquals(thrown, e)) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(e).Throw();
             throw thrown;
         }
-        finally { Guard.Cancellation = previous; }
+        finally
+        {
+            Guard.Cancellation = previous;
+            Guard.DeadlineTicks = previousDeadline;
+        }
     }
 
     /// <summary>

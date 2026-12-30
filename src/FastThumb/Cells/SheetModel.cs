@@ -32,6 +32,17 @@ internal sealed class SheetSnapshot
     // limits for what a reader keeps from a file: the renderer prints at most 501 columns, and merges are only drawn
     public const int MaxColumn = 500;
     public const int MaxMerges = 1 << 16;
+    public const int MaxSheets = 256;
+    public const int MaxCellTextLength = 1024;
+
+    /// <summary>Clips an overly long cell string to a displayable length and charges retained text against the per-call budget.</summary>
+    public static string ClipText(string text, bool chargeBudget = true)
+    {
+        if (text.Length == 0) return "";
+        if (text.Length > MaxCellTextLength) text = text[..MaxCellTextLength];
+        if (chargeBudget) Guard.ConsumeTextChars(text.Length);
+        return text;
+    }
 
     public string Name = "";
     public bool Visible = true;
@@ -53,7 +64,11 @@ internal sealed class SheetSnapshot
     public CellData Cell(int row, int column)
     {
         if (!Rows.TryGetValue(row, out var cells)) Rows[row] = cells = [];
-        if (!cells.TryGetValue(column, out var cell)) cells[column] = cell = new CellData();
+        if (!cells.TryGetValue(column, out var cell))
+        {
+            Guard.ConsumeCells();
+            cells[column] = cell = new CellData();
+        }
         return cell;
     }
 
@@ -66,13 +81,19 @@ internal sealed class SheetSnapshot
     public static float WidthToPoints(double characters, RunProps? defaultFont = null)
     {
         defaultFont ??= DefaultStyle.Font;
-        var key = (defaultFont.Font, defaultFont.Size, defaultFont.Bold);
+        var fontName = Guard.ClampFontName(defaultFont.Font);
+        var fontSize = double.IsFinite(defaultFont.Size) ? Math.Clamp(defaultFont.Size, 1f, 1000f) : 11f;
+        var key = (fontName, fontSize, defaultFont.Bold);
         if (!DigitWidths.TryGetValue(key, out var digit))
         {
-            using var font = new SKFont(FontCache.Get(defaultFont), defaultFont.Size) { Hinting = SKFontHinting.None, LinearMetrics = true };
+            var normalized = ReferenceEquals(fontName, defaultFont.Font) && fontSize == defaultFont.Size ? defaultFont : defaultFont.Clone();
+            normalized.Font = fontName;
+            normalized.Size = fontSize;
+            using var font = new SKFont(FontCache.Get(normalized), fontSize) { Hinting = SKFontHinting.None, LinearMetrics = true };
             digit = Math.Max(1f, font.MeasureText("0"));
-            // keys come from documents: past the cap a width is measured each time, not kept
-            if (DigitWidths.Count < 1024 && defaultFont.Font.Length <= 256) DigitWidths.TryAdd(key, digit);
+            // rolling cap so one hostile workbook cannot prevent subsequent fonts from caching
+            if (DigitWidths.Count >= 1024) DigitWidths.Clear();
+            DigitWidths.TryAdd(key, digit);
         }
         var pixelDigit = Math.Max(1, Math.Round(digit * 96 / 72));
         var pixels = Math.Truncate((256 * characters + Math.Truncate(128 / pixelDigit)) / 256 * pixelDigit);

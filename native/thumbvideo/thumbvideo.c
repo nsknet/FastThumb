@@ -62,6 +62,12 @@
 #define MAX_SIDE         16384
 #define MAX_PIXELS       (8192 * 4352)   /* per frame, checked by the decoders before they allocate: 8K DCI fits, a
                                            crafted 16000x16000 header (GBs of reference frames) does not */
+#define MAX_STREAMS      32              /* cap tracks so a crafted container cannot hold hundreds of open probe decoders */
+#define MAX_INDEX_SIZE   (8 * 1024 * 1024)
+#define MAX_PROBE_SIZE   (4 * 1024 * 1024)
+#define MAX_ANALYZE_US   (5 * AV_TIME_BASE)
+#define MAX_PKT_FRAMES   16              /* max shown frames accepted from a single packet (guards AV1 superframes) */
+#define MAX_DECODE_BUFFERS 20            /* caps reference-frame DPB buffers (mitigates 31x 8K HEVC multi-GB DPB) */
 
 typedef int (*tv_read)(void *opaque, uint8_t *buffer, int size);         /* bytes read, 0 = end, <0 = error */
 typedef int64_t (*tv_seek)(void *opaque, int64_t offset, int whence);    /* whence 0/1/2 = set/cur/end, 0x10000 = report size; <0 = error */
@@ -87,7 +93,22 @@ typedef struct State {
     AVPacket *packet;
     AVFrame *scratch;
     int stream;
+    int allocated_buffers;
 } State;
+
+static int bounded_get_buffer2(AVCodecContext *avctx, AVFrame *frame, int flags)
+{
+    State *s = avctx->opaque;
+    int64_t cw = avctx->coded_width > 0 ? avctx->coded_width : frame->width;
+    int64_t ch = avctx->coded_height > 0 ? avctx->coded_height : frame->height;
+    int64_t w = frame->width > 0 ? frame->width : cw;
+    int64_t h = frame->height > 0 ? frame->height : ch;
+    if (cw <= 0 || ch <= 0 || w <= 0 || h <= 0) return AVERROR(EINVAL);
+    if (cw > MAX_SIDE || ch > MAX_SIDE || w > MAX_SIDE || h > MAX_SIDE) return AVERROR(ENOMEM);
+    if (cw * ch > MAX_PIXELS || w * h > MAX_PIXELS) return AVERROR(ENOMEM);
+    if (s && expired(s)) return AVERROR(ETIMEDOUT);
+    return avcodec_default_get_buffer2(avctx, frame, flags);
+}
 
 static int io_read(void *opaque, uint8_t *buffer, int size)
 {
@@ -158,13 +179,25 @@ static int grab(State *s, AVFrame *frame, int64_t target)
 
         ret = avcodec_send_packet(s->decoder, s->packet);
         av_packet_unref(s->packet);
+        int pkt_frames = 0;
         while (ret >= 0 || ret == AVERROR(EAGAIN)) {
+            if (expired(s)) return have ? 0 : AVERROR(ETIMEDOUT);
             ret = avcodec_receive_frame(s->decoder, s->scratch);
             if (ret < 0) break;
             av_frame_unref(frame);
             av_frame_move_ref(frame, s->scratch);
             have = 1;
+            /* recompute forward pixel budget if the stream switched resolution mid-stream */
+            {
+                int64_t fp = (int64_t)frame->width * frame->height;
+                if (fp > pixels) {
+                    pixels = fp;
+                    if (FORWARD_PIXELS / pixels < limit) limit = FORWARD_PIXELS / pixels;
+                    if (limit < MIN_FORWARD) limit = MIN_FORWARD;
+                }
+            }
             if (reached(frame, target)) return 0;
+            if (++pkt_frames >= MAX_PKT_FRAMES) return 0;
             ret = 0;
         }
         if (have) {
@@ -182,11 +215,14 @@ static int grab(State *s, AVFrame *frame, int64_t target)
     }
     if (!started) return AVERROR_INVALIDDATA;
     avcodec_send_packet(s->decoder, NULL);
-    while (avcodec_receive_frame(s->decoder, s->scratch) >= 0) {
-        av_frame_unref(frame);
-        av_frame_move_ref(frame, s->scratch);
-        have = 1;
-        if (reached(frame, target)) break;
+    {
+        int flush_frames = 0;
+        while (!expired(s) && ++flush_frames <= MAX_PKT_FRAMES && avcodec_receive_frame(s->decoder, s->scratch) >= 0) {
+            av_frame_unref(frame);
+            av_frame_move_ref(frame, s->scratch);
+            have = 1;
+            if (reached(frame, target)) break;
+        }
     }
     return have ? 0 : AVERROR_INVALIDDATA;
 }
@@ -222,11 +258,11 @@ static int to_rgb(State *s, const AVStream *stream, const AVFrame *frame, tv_inf
     uint8_t *planes[4] = { 0 };
     int strides[4] = { 0 };
 
-    if (width <= 0 || height <= 0 || width > MAX_SIDE || height > MAX_SIDE) return TV_E_DECODE;
+    if (width <= 0 || height <= 0 || width > MAX_SIDE || height > MAX_SIDE || (int64_t)width * height > MAX_PIXELS) return TV_E_DECODE;
     if (aspect.num > 0 && aspect.den > 0 && aspect.num != aspect.den) {
         double ratio = av_q2d(aspect);
         if (ratio > 0.2 && ratio < 5.0) out_width = (int)lrint(width * ratio);   /* anamorphic: display width */
-        if (out_width < 1 || out_width > MAX_SIDE) out_width = width;
+        if (out_width < 1 || out_width > MAX_SIDE || (int64_t)out_width * height > MAX_PIXELS) out_width = width;
     }
 
     scaler = sws_getContext(width, height, frame->format, out_width, height, AV_PIX_FMT_RGB24,
@@ -289,25 +325,41 @@ static int attempt(tv_read read, tv_seek seek, void *opaque, double fraction, in
     }
     s.format->pb = io;
     s.format->flags |= AVFMT_FLAG_CUSTOM_IO;
+    s.format->max_streams = MAX_STREAMS;
+    s.format->max_index_size = MAX_INDEX_SIZE;
+    s.format->probesize = MAX_PROBE_SIZE;
+    s.format->max_analyze_duration = MAX_ANALYZE_US;
+    s.format->max_probe_packets = 128;
+    s.format->fps_probe_size = 0;
     s.format->interrupt_callback.callback = expired;
     s.format->interrupt_callback.opaque = &s;
 
-    ret = avformat_open_input(&s.format, NULL, NULL, NULL);    /* frees the context itself on failure */
+    {
+        AVDictionary *open_opts = NULL;
+        av_dict_set(&open_opts, "ignore_editlist", "1", 0);
+        ret = avformat_open_input(&s.format, NULL, NULL, &open_opts);    /* frees the context itself on failure */
+        av_dict_free(&open_opts);
+    }
     if (ret < 0) { fail(error, error_size, "not a readable video container", ret); result = TV_E_CONTAINER; goto done; }
     snprintf(info->container, sizeof(info->container), "%s", s.format->iformat->name);
-    /* find_stream_info decodes frames too: the same pixel limit for its decoders */
+    /* find_stream_info decodes frames too: bound pixels on all existing streams and limit probing work */
     {
         unsigned count = s.format->nb_streams;
         AVDictionary **limits = count ? av_calloc(count, sizeof(*limits)) : NULL;
         if (count && !limits) { fail(error, error_size, "out of memory", 0); result = TV_E_MEMORY; goto done; }
         for (i = 0; i < count; i++) av_dict_set_int(&limits[i], "max_pixels", MAX_PIXELS, 0);
-        ret = avformat_find_stream_info(s.format, limits);    /* streams it adds on the way get the defaults */
+        ret = avformat_find_stream_info(s.format, limits);
         for (i = 0; i < count; i++) av_dict_free(&limits[i]);
         av_free(limits);
     }
     if (ret < 0) { fail(error, error_size, "cannot read the stream layout", ret); result = TV_E_CONTAINER; goto done; }
 
     ret = av_find_best_stream(s.format, AVMEDIA_TYPE_VIDEO, -1, -1, &codec, 0);
+    if (ret >= 0 && codec && codec->id == AV_CODEC_ID_RAWVIDEO) {
+        fail(error, error_size, "video codec 'rawvideo' is not supported", 0);
+        result = TV_E_CODEC;
+        goto done;
+    }
     if (ret == AVERROR_DECODER_NOT_FOUND) {
         char message[96];
         const char *name = "unknown";
@@ -334,6 +386,8 @@ static int attempt(tv_read read, tv_seek seek, void *opaque, double fraction, in
     if (!s.decoder) { fail(error, error_size, "out of memory", 0); result = TV_E_MEMORY; goto done; }
     if ((ret = avcodec_parameters_to_context(s.decoder, stream->codecpar)) < 0) { fail(error, error_size, "bad codec parameters", ret); goto done; }
     s.decoder->pkt_timebase = stream->time_base;
+    s.decoder->opaque = &s;
+    s.decoder->get_buffer2 = bounded_get_buffer2;
     threads = av_cpu_count();
     s.decoder->thread_count = threads < 1 ? 1 : threads > MAX_THREADS ? MAX_THREADS : threads;
     s.decoder->max_pixels = MAX_PIXELS;                       /* the stream header can lie: the decoder checks every frame */
@@ -404,6 +458,7 @@ TV_API int tv_frame(tv_read read, tv_seek seek, void *opaque, double fraction, i
     if (!(fraction >= 0)) fraction = 0;
     if (fraction > 0.98) fraction = 0.98;
     av_log_set_level(getenv("THUMBVIDEO_LOG") ? AV_LOG_VERBOSE : AV_LOG_QUIET);   /* libav diagnostics on stderr, for a file that will not open */
+    av_max_alloc(256 * 1024 * 1024);   /* caps any single FFmpeg allocation (MP4 stsz, FLV metadata, dynamic probe 16K frames) while allowing 8K frames */
     if (timeout_ms > 0) deadline = av_gettime_relative() + (int64_t)timeout_ms * 1000;
 
     result = attempt(read, seek, opaque, fraction, deadline, info, rgb, error, error_size);

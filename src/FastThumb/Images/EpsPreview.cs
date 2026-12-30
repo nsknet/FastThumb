@@ -49,11 +49,11 @@ internal static class EpsPreview
         return ((int)start, (int)length);
     }
 
-    public static (int Width, int Height) Size(byte[] data)
+    public static (int Width, int Height) Size(byte[] data, long maxPixels = 268_435_456)
     {
         var (ps, tiff) = Sections(data);
         if (BoundingBox(ps.Span) is { } box) return box;
-        using var preview = Decode(ps.Span, tiff, DecodeRequest.Full(long.MaxValue));
+        using var preview = Decode(ps.Span, tiff, DecodeRequest.Full(maxPixels));
         return (preview.Width, preview.Height);
     }
 
@@ -179,7 +179,11 @@ internal static class EpsPreview
         }
         else stored[..Math.Min(stored.Length, count)].CopyTo(indices);
         var pixels = new byte[(long)count * 3];
-        for (var p = 0; p < count; p++) palette.Slice(indices[p] * 3, 3).CopyTo(pixels.AsSpan(p * 3));
+        for (var p = 0; p < count; p++)
+        {
+            if ((p & 0xFFFF) == 0) Guard.Check();
+            palette.Slice(indices[p] * 3, 3).CopyTo(pixels.AsSpan(p * 3));
+        }
         return ManagedImages.FromPixels(pixels, width, height, 3);
     }
 
@@ -201,11 +205,13 @@ internal static class EpsPreview
 
     private static List<double> Numbers(ReadOnlySpan<byte> line)
     {
-        var numbers = new List<double>();
-        foreach (var word in Encoding.ASCII.GetString(line).Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
+        var slice = line.Length > 256 ? line[..256] : line;
+        var numbers = new List<double>(4);
+        foreach (var word in Encoding.ASCII.GetString(slice).Split([' ', '\t'], StringSplitOptions.RemoveEmptyEntries))
         {
             if (!double.TryParse(word, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) || double.IsNaN(value) || Math.Abs(value) > 1e7) break;
             numbers.Add(value);
+            if (numbers.Count >= 8) break;
         }
         return numbers;
     }

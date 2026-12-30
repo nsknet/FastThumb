@@ -123,7 +123,7 @@ public static unsafe class ClippingPath
                 VipsInit.Ensure();
                 using var vips = flat.WrapNetVips(attachIcc: true);
                 var vf = resolvedFilter == PngFilter.Up ? NetVips.Enums.ForeignPngFilter.Up : NetVips.Enums.ForeignPngFilter.None;
-                png = vips.PngsaveBuffer(compression: pngCompressionLevel, filter: vf);
+                png = VipsInit.RunWithKill(vips, () => vips.PngsaveBuffer(compression: pngCompressionLevel, filter: vf));
 #endif
                 return new ClippedImage(png, flat.Width, flat.Height, clipped);
             }
@@ -288,6 +288,7 @@ public static unsafe class ClippingPath
         if (limits.Timeout is { } after) deadline!.CancelAfter(after);
         prevToken = Guard.Cancellation;
         Guard.Cancellation = deadline?.Token ?? cancellationToken;
+        using var budget = Guard.EnterBudget();
         try
         {
             var request = DecodeRequest.Full(limits.MaxPixels) with { MaxIccBytes = limits.MaxIccProfileBytes };
@@ -482,8 +483,8 @@ public static unsafe class ClippingPath
         using var path = BuildPath(pathData, width, height, orientation, out var segments, out var segmentRows);
         if (path == null) return null;
 
-        var spansARow = Math.Min(segments, width);
-        var work = segmentRows * spansARow;
+        var spansARow = Math.Min(segments, Math.Max(width, 64));
+        var work = Math.Max(segmentRows * spansARow, (long)segments * Math.Max(1, height));
         if (work > MaskWorkLimit)
             throw new ResourceLimitExceededException("The clipping path crosses the picture too many times to be drawn.");
 

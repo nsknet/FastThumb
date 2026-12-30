@@ -40,7 +40,7 @@ internal static class CdrPreview
     private static byte[]? Preview(byte[] data)
     {
         if (IsRiff(data)) return Disp(data);
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         var preview = zip.Entries
             .Where(e => e.FullName.StartsWith("previews/", StringComparison.OrdinalIgnoreCase)
                 && Path.GetExtension(e.FullName).ToLowerInvariant() is ".png" or ".jpg" or ".jpeg" or ".bmp")

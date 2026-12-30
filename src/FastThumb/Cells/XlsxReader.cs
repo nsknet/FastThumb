@@ -25,7 +25,7 @@ internal static class XlsxReader
 
     public static List<SheetSnapshot> Read(byte[] data)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         XElement? Xml(string path)
         {
             var entry = zip.GetEntry(path);
@@ -49,7 +49,7 @@ internal static class XlsxReader
         if (zip.GetEntry("xl/sharedStrings.xml") is { } sharedEntry)
         {
             using var stream = Guard.Open(sharedEntry);
-            using var reader = XmlReader.Create(stream, Guard.Xml);
+            using var reader = Guard.Depth(XmlReader.Create(stream, Guard.Xml));
             StringBuilder? current = null;
             var phonetic = 0;
             var more = reader.Read();
@@ -75,13 +75,15 @@ internal static class XlsxReader
         }
 
         var sheets = new List<SheetSnapshot>();
+        var seenParts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var index = 0;
         foreach (var element in workbook.Element(S + "sheets")?.Elements(S + "sheet") ?? [])
         {
+            if (sheets.Count >= SheetSnapshot.MaxSheets) break;
             var sheet = new SheetSnapshot { Name = (string?)element.Attribute("name") ?? "", Visible = (string?)element.Attribute("state") is null or "visible" };
             var localIndex = index++;
             sheets.Add(sheet);
-            if (!sheet.Visible || (string?)element.Attribute(R + "id") is not { } id || !targets.TryGetValue(id, out var path) || zip.GetEntry(path) is not { } entry) continue;
+            if (!sheet.Visible || (string?)element.Attribute(R + "id") is not { } id || !targets.TryGetValue(id, out var path) || !seenParts.Add(path) || zip.GetEntry(path) is not { } entry) continue;
             var defaultFont = styles.Count > 0 ? styles[0].Font : SheetSnapshot.DefaultStyle.Font;
             sheet.DefaultColumnWidth = SheetSnapshot.WidthToPoints(8.43 + 5.0 / 7, defaultFont);
             using (var stream = Guard.Open(entry)) ReadSheet(stream, sheet, strings, styles, date1904, defaultFont);
@@ -125,7 +127,7 @@ internal static class XlsxReader
         var rels = xml(folder + "_rels/" + sheetPath[folder.Length..] + ".rels");
         if (rels == null) return;
         var derived = new Dictionary<(CellStyle, int), CellStyle>();
-        var budget = 8L << 20;                                   // table cells styled in all: tables may be many and overlap
+        var budget = 200_000L;                                   // table cells styled in all per sheet: tables may be many and overlap
         foreach (var rel in rels.Elements(Rel + "Relationship"))
         {
             if (!((string?)rel.Attribute("Type") ?? "").EndsWith("/table", StringComparison.Ordinal) || (string?)rel.Attribute("Target") is not { } target) continue;
@@ -171,6 +173,7 @@ internal static class XlsxReader
             if (lastRow >= range.Row1 && lastColumn >= range.Column1 && (budget -= (long)(lastRow - range.Row1 + 1) * (lastColumn - range.Column1 + 1)) < 0) break;
             for (var r = range.Row1; r <= lastRow; r++)
             {
+                if ((r & 63) == 0) Guard.Check();
                 var header = r - range.Row1 < headerRows;
                 var kind = header ? 0 : stripes && (!light || group != 1) && (r - range.Row1 - headerRows) % 2 == 0 ? 1 : 2;
                 if (kind == 2 && !rowLines) continue;
@@ -198,14 +201,18 @@ internal static class XlsxReader
             return color != null && (double?)e.Attribute("tint") is { } tint && tint != 0 ? Tint(color.Value, tint) : color;
         }
 
-        var formats = (root.Element(S + "numFmts")?.Elements(S + "numFmt") ?? [])
-            .Where(f => f.Attribute("numFmtId") != null).ToDictionary(f => (int)f.Attribute("numFmtId")!, f => (string?)f.Attribute("formatCode") ?? "General");
+        var formats = new Dictionary<int, string>();
+        foreach (var f in root.Element(S + "numFmts")?.Elements(S + "numFmt") ?? [])
+        {
+            if (formats.Count >= 65_536) break;
+            if ((int?)f.Attribute("numFmtId") is { } fid) formats[fid] = (string?)f.Attribute("formatCode") ?? "General";
+        }
         var fonts = (root.Element(S + "fonts")?.Elements(S + "font") ?? []).Select(f =>
         {
             static bool On(XElement? e) => e != null && (string?)e.Attribute("val") is not ("0" or "false");
             return new RunProps
             {
-                Font = (string?)f.Element(S + "name")?.Attribute("val") ?? "Calibri",
+                Font = Guard.ClampFontName((string?)f.Element(S + "name")?.Attribute("val") ?? "Calibri"),
                 Size = (float?)f.Element(S + "sz")?.Attribute("val") ?? 11,
                 Bold = On(f.Element(S + "b")),
                 Italic = On(f.Element(S + "i")),
@@ -263,7 +270,7 @@ internal static class XlsxReader
 
     private static void ReadSheet(Stream stream, SheetSnapshot sheet, List<string> strings, List<CellStyle> styles, bool date1904, RunProps defaultFont)
     {
-        using var reader = XmlReader.Create(stream, Guard.Xml);
+        using var reader = Guard.Depth(XmlReader.Create(stream, Guard.Xml));
         float? Number(string name) => float.TryParse(reader.GetAttribute(name), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
         bool On(string name) => reader.GetAttribute(name) is "1" or "true";
         var row = -1;
@@ -287,10 +294,12 @@ internal static class XlsxReader
                 case "pageSetUpPr": sheet.FitToPage = On("fitToPage"); break;
                 case "col":
                     int min = (int)(Number("min") ?? 1) - 1, max = Math.Min((int)(Number("max") ?? 1) - 1, min + 1000);
+                    float? colWidthPts = Number("width") is { } wVal ? SheetSnapshot.WidthToPoints(wVal, defaultFont) : null;
+                    var colHidden = On("hidden");
                     for (var c = Math.Max(0, min); c <= max && c <= MaxColumns && columnBudget-- > 0; c++)
                     {
-                        if (Number("width") is { } width) sheet.ColumnWidths[c] = SheetSnapshot.WidthToPoints(width, defaultFont);
-                        if (On("hidden")) sheet.HiddenColumns.Add(c);
+                        if (colWidthPts != null) sheet.ColumnWidths[c] = colWidthPts.Value;
+                        if (colHidden) sheet.HiddenColumns.Add(c);
                     }
                     break;
                 case "row":
@@ -307,6 +316,7 @@ internal static class XlsxReader
                     var styleIndex = (int)(Number("s") ?? 0);
                     var style = styleIndex < styles.Count ? styles[styleIndex] : SheetSnapshot.DefaultStyle;
                     string? value = null;
+                    StringBuilder? inlineText = null;
                     if (!reader.IsEmptyElement)
                     {
                         using var cell = reader.ReadSubtree();
@@ -314,22 +324,33 @@ internal static class XlsxReader
                         {
                             if (cell.NodeType != XmlNodeType.Element) continue;
                             if (cell.LocalName == "v") value = cell.ReadElementContentAsString();
-                            else if (cell.LocalName == "t") value = (value ?? "") + cell.ReadElementContentAsString(); // inline string
+                            else if (cell.LocalName == "t")
+                            {
+                                var chunk = cell.ReadElementContentAsString();
+                                if (inlineText == null && value == null) value = chunk;
+                                else
+                                {
+                                    inlineText ??= new StringBuilder(value ?? "");
+                                    if (inlineText.Length < SheetSnapshot.MaxCellTextLength)
+                                        inlineText.Append(chunk);
+                                }
+                            }
                         }
                     }
+                    if (inlineText != null) value = inlineText.ToString();
                     if (position is not { Row: <= MaxRows, Column: <= SheetSnapshot.MaxColumn }) break;
                     var data = sheet.Cell(position.Value.Row, position.Value.Column);
                     data.Style = style;
                     if (value == null) break;
                     switch (type)
                     {
-                        case "s": data.Text = int.TryParse(value, out var shared) && shared < strings.Count ? strings[shared] : ""; break;
-                        case "str" or "inlineStr": data.Text = value; break;
+                        case "s": data.Text = int.TryParse(value, out var shared) && shared >= 0 && shared < strings.Count ? strings[shared] : ""; break;
+                        case "str" or "inlineStr": data.Text = SheetSnapshot.ClipText(value); break;
                         case "b": data.Text = value == "1" ? "TRUE" : "FALSE"; data.Centered = true; break;
-                        case "e": data.Text = value; data.Centered = true; break;
+                        case "e": data.Text = SheetSnapshot.ClipText(value); data.Centered = true; break;
                         default:
-                            if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) { data.Text = NumberFormat.Format(number, style.Format, date1904); data.Numeric = true; }
-                            else data.Text = value;
+                            if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) { data.Text = SheetSnapshot.ClipText(NumberFormat.Format(number, style.Format, date1904)); data.Numeric = true; }
+                            else data.Text = SheetSnapshot.ClipText(value);
                             break;
                     }
                     break;

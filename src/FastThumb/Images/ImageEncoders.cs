@@ -27,13 +27,13 @@ internal static class ImageEncoders
         using var image = raw.Copy(xres: options.Dpi / MillimetresAnInch, yres: options.Dpi / MillimetresAnInch);
         return options.Format switch
         {
-            ImageFormat.Jpeg => WithJfif(image.JpegsaveBuffer(q: options.Quality, keep: Enums.ForeignKeep.Icc), options.Dpi),
-            ImageFormat.WebP => image.WebpsaveBuffer(q: options.Quality, effort: 2, keep: Enums.ForeignKeep.Icc),
+            ImageFormat.Jpeg => WithJfif(VipsInit.RunWithKill(image, () => image.JpegsaveBuffer(q: options.Quality, keep: Enums.ForeignKeep.Icc), raw), options.Dpi),
+            ImageFormat.WebP => VipsInit.RunWithKill(image, () => image.WebpsaveBuffer(q: options.Quality, effort: 2, keep: Enums.ForeignKeep.Icc), raw),
             // horizontal differencing: a photo is about a third smaller with it, and every reader of LZW knows it
-            ImageFormat.Tiff => image.TiffsaveBuffer(compression: Enums.ForeignTiffCompression.Lzw, predictor: Enums.ForeignTiffPredictor.Horizontal,
-                resunit: Enums.ForeignTiffResunit.Inch, keep: Enums.ForeignKeep.Icc),
-            ImageFormat.Gif => image.GifsaveBuffer(keep: Enums.ForeignKeep.None),
-            _ => image.PngsaveBuffer(compression: options.PngCompressionLevel, filter: Enums.ForeignPngFilter.Up, keep: Enums.ForeignKeep.Icc),
+            ImageFormat.Tiff => VipsInit.RunWithKill(image, () => image.TiffsaveBuffer(compression: Enums.ForeignTiffCompression.Lzw, predictor: Enums.ForeignTiffPredictor.Horizontal,
+                resunit: Enums.ForeignTiffResunit.Inch, keep: Enums.ForeignKeep.Icc), raw),
+            ImageFormat.Gif => VipsInit.RunWithKill(image, () => image.GifsaveBuffer(keep: Enums.ForeignKeep.None), raw),
+            _ => VipsInit.RunWithKill(image, () => image.PngsaveBuffer(compression: options.PngCompressionLevel, filter: Enums.ForeignPngFilter.Up, keep: Enums.ForeignKeep.Icc), raw),
         };
     }
 

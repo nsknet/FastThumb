@@ -57,7 +57,7 @@ internal static class FormatDetector
         if (IsVideo(data, extension)) return DocumentFormat.Video;
         if (data.Length >= 4 && data[0] == 'P' && data[1] == 'K' && data[2] == 3 && data[3] == 4)
         {
-            using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+            using var zip = Guard.OpenZip(data);
             if (zip.GetEntry("word/document.xml") != null) return DocumentFormat.Docx;
             if (zip.GetEntry("ppt/presentation.xml") != null) return DocumentFormat.Pptx;
             if (zip.GetEntry("xl/workbook.xml") != null) return DocumentFormat.Xlsx;

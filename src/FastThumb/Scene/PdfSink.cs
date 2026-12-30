@@ -50,13 +50,16 @@ internal static class PdfSink
         private byte[] _data = new byte[capacity];
         public int Length { get; private set; }
 
+        private const int MaxStreamBytes = 128 << 20;
+
         private void Ensure(int extra)
         {
-            var need = Length + extra;
+            var need = (long)Length + extra;
             if (need <= _data.Length) return;
-            var next = _data.Length * 2;
+            if (need > MaxStreamBytes) throw new ResourceLimitExceededException("The preview PDF page content stream is too large.");
+            var next = (long)_data.Length * 2;
             while (next < need) next *= 2;
-            Array.Resize(ref _data, next);
+            Array.Resize(ref _data, (int)Math.Min(next, MaxStreamBytes));
         }
 
         public ByteBuffer Byte(byte b) { Ensure(1); _data[Length++] = b; return this; }
@@ -183,6 +186,7 @@ internal static class PdfSink
         var imageRefs = new StringBuilder();
         for (var i = 0; i < images.Count; i++)
         {
+            Guard.Check();
             var id = pdf.Reserve();
             WriteImage(pdf, id, images[i]);
             imageRefs.Append("/Im").Append(i + 1).Append(' ').Append(id).Append(" 0 R ");
@@ -192,6 +196,7 @@ internal static class PdfSink
         var kids = new StringBuilder();
         for (var i = 0; i < scenes.Count; i++)
         {
+            Guard.Check();
             int page = pdf.Reserve(), stream = pdf.Reserve();
             pdf.Set(page, $"<< /Type /Page /Parent {pages} 0 R /MediaBox [0 0 {N(scenes[i].Width)} {N(scenes[i].Height)}] /Contents {stream} 0 R /Resources {resources} 0 R >>");
             pdf.SetStream(stream, "", streams[i].Span);
@@ -210,8 +215,10 @@ internal static class PdfSink
         SKTypeface? lastFace = null;
         FontUse? lastUse = null;
 
-        foreach (var op in scene.Ops)
+        for (var opIndex = 0; opIndex < scene.Ops.Count; opIndex++)
         {
+            if ((opIndex & 255) == 0) Guard.Check();
+            var op = scene.Ops[opIndex];
             switch (op)
             {
                 case PageScene.TextOp text when text.Glyphs.Length > 0:
@@ -229,17 +236,41 @@ internal static class PdfSink
                         lastUse = use;
                     }
                     var mapped = text.Source != null && text.Source.Length == text.Glyphs.Length;
-                    content.Ascii("BT /F").Int(use.Index).Byte((byte)' ').Num(text.Font.Size).Ascii(" Tf ")
-                        .Rgb(text.Color).Ascii(" rg 1 0 0 -1 ").Num(text.Positions[0].X).Byte((byte)' ').Num(text.Positions[0].Y).Ascii(" Tm <");
                     var glyphs = text.Glyphs;
                     var source = text.Source;
-                    for (var i = 0; i < glyphs.Length; i++)
+                    if (text.NaturalWidths is not { } natural || glyphs.Length == 1)
                     {
-                        var glyph = glyphs[i];
-                        content.Hex4(glyph);
-                        use.Record(glyph, mapped ? source![i] : -1);
+                        content.Ascii("BT /F").Int(use.Index).Byte((byte)' ').Num(text.Font.Size).Ascii(" Tf ")
+                            .Rgb(text.Color).Ascii(" rg 1 0 0 -1 ").Num(text.Positions[0].X).Byte((byte)' ').Num(text.Positions[0].Y).Ascii(" Tm <");
+                        for (var i = 0; i < glyphs.Length; i++)
+                        {
+                            var glyph = glyphs[i];
+                            content.Hex4(glyph);
+                            use.Record(glyph, mapped ? source![i] : -1);
+                        }
+                        content.Ascii("> Tj ET\n");
                     }
-                    content.Ascii("> Tj ET\n");
+                    else
+                    {
+                        var positions = text.Positions;
+                        content.Ascii("BT /F").Int(use.Index).Byte((byte)' ').Num(text.Font.Size).Ascii(" Tf ").Rgb(text.Color).Ascii(" rg");
+                        var first = 0;
+                        for (var i = 1; i <= glyphs.Length; i++)
+                        {
+                            if ((i & 511) == 0) Guard.Check();
+                            if (i < glyphs.Length && Math.Abs(positions[i].X - (positions[i - 1].X + natural[i - 1])) < 0.1f && Math.Abs(positions[i].Y - positions[i - 1].Y) < 0.05f) continue;
+                            content.Ascii(" 1 0 0 -1 ").Num(positions[first].X).Byte((byte)' ').Num(positions[first].Y).Ascii(" Tm <");
+                            for (var k = first; k < i; k++)
+                            {
+                                var glyph = glyphs[k];
+                                content.Hex4(glyph);
+                                use.Record(glyph, mapped ? source![k] : -1);
+                            }
+                            content.Ascii("> Tj");
+                            first = i;
+                        }
+                        content.Ascii(" ET\n");
+                    }
                     break;
 
                 case PageScene.LineOp line:
@@ -512,8 +543,9 @@ internal static class PdfSink
 /// </summary>
 internal sealed class FontProgram
 {
-    private const int MaxCacheEntries = 1024;
-    private static readonly ConcurrentDictionary<SKTypeface, FontProgram?> Cache = new(ReferenceEqualityComparer.Instance);
+    private sealed class CacheEntry(FontProgram? program) { public readonly FontProgram? Program = program; }
+    // Weakly keyed by SKTypeface: long-lived system fonts stay cached, while embedded fonts are freed once their PagedDocument is disposed.
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<SKTypeface, CacheEntry> Cache = new();
 
     private readonly byte[] _head, _hhea, _maxp, _hmtx, _glyf;
     private readonly byte[]? _cvt, _fpgm, _prep;
@@ -532,12 +564,11 @@ internal sealed class FontProgram
 
     public static FontProgram? Get(SKTypeface typeface)
     {
-        if (Cache.TryGetValue(typeface, out var cached)) return cached;
+        if (Cache.TryGetValue(typeface, out var cached)) return cached.Program;
         FontProgram? built;
         try { built = new FontProgram(typeface); }
         catch (Exception) { built = null; }
-        if (Cache.Count >= MaxCacheEntries) Cache.Clear();
-        return Cache.GetOrAdd(typeface, built);
+        return Cache.GetValue(typeface, _ => new CacheEntry(built)).Program;
     }
 
     private static uint Tag(string tag) => (uint)(tag[0] << 24 | tag[1] << 16 | tag[2] << 8 | tag[3]);
@@ -598,21 +629,24 @@ internal sealed class FontProgram
         // every glyph is expanded once (.notdef = 0 included), so a composite that refers to itself cannot loop
         var keep = new HashSet<int>();
         var pending = new Stack<int>();
-        pending.Push(0);
-        foreach (var g in glyphs) pending.Push(g);
+        void Enqueue(int g) { if ((uint)g < (uint)_numGlyphs && keep.Add(g)) pending.Push(g); }
+        Enqueue(0);
+        foreach (var g in glyphs) Enqueue(g);
         var maxGlyph = 0;
+        var componentsSeen = 0;
         while (pending.Count > 0)
         {
+            if ((++componentsSeen & 1023) == 0) Guard.Check();
             var glyph = pending.Pop();
-            if ((uint)glyph >= (uint)_numGlyphs || !keep.Add(glyph)) continue;
             if (glyph > maxGlyph) maxGlyph = glyph;
             var data = Outline(glyph);
             if (data.Length < 10 || BinaryPrimitives.ReadInt16BigEndian(data) >= 0) continue;
             var at = 10;
-            while (at + 4 <= data.Length)
+            var parts = 0;
+            while (at + 4 <= data.Length && ++parts <= 1024)
             {
                 var flags = BinaryPrimitives.ReadUInt16BigEndian(data[at..]);
-                pending.Push(BinaryPrimitives.ReadUInt16BigEndian(data[(at + 2)..]));
+                Enqueue(BinaryPrimitives.ReadUInt16BigEndian(data[(at + 2)..]));
                 at += 4 + ((flags & 0x1) != 0 ? 4 : 2);
                 if ((flags & 0x8) != 0) at += 2; else if ((flags & 0x40) != 0) at += 4; else if ((flags & 0x80) != 0) at += 8;
                 if ((flags & 0x20) == 0) break;
@@ -641,13 +675,17 @@ internal sealed class FontProgram
             maxp = _maxp;
         }
 
+        var maxGlyfOut = Math.Min(Math.Max((long)_glyf.Length * 2, 1L << 20), 32L << 20);
         using var glyf = new MemoryStream();
         var loca = new byte[(newNumGlyphs + 1) * 4];
         for (var glyph = 0; glyph < newNumGlyphs; glyph++)
         {
+            if ((glyph & 1023) == 0) Guard.Check();
             BinaryPrimitives.WriteUInt32BigEndian(loca.AsSpan(glyph * 4), (uint)glyf.Position);
             if (!keep.Contains(glyph)) continue;
             var outline = Outline(glyph);
+            if (glyf.Position + outline.Length > maxGlyfOut)
+                throw new ResourceLimitExceededException("The embedded font glyph table expands past the subset limit.");
 #if NETFRAMEWORK
             if (outline.Length > 0) { var copy = outline.ToArray(); glyf.Write(copy, 0, copy.Length); }
 #else

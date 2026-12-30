@@ -148,7 +148,7 @@ internal sealed class DocReader : IPageSource
                 if (ch == 0) break;
                 chars.Append(ch);
             }
-            names.Add(chars.ToString());
+            names.Add(Guard.ClampFontName(chars.ToString()));
             at += length;
         }
         return names.ToArray();
@@ -270,15 +270,21 @@ internal sealed class DocReader : IPageSource
 
     private void ReadFormattedDiskPages(ReadOnlySpan<byte> plcfBte, bool character)
     {
+        const int MaxFkpEntries = 500_000;
+        var seenPages = new HashSet<int>();
         var count = (plcfBte.Length - 4) / 8;
         for (var i = 0; i < count; i++)
         {
+            if ((i & 255) == 0) Guard.Check();
             long pageLong = (long)(BinaryPrimitives.ReadUInt32LittleEndian(plcfBte[((count + 1) * 4 + i * 4)..]) & 0x3FFFFF) * 512;
             if (pageLong <= 0 || pageLong + 512 > _main.Length) continue;
             var page = (int)pageLong;
+            if (!seenPages.Add(page)) continue;
             var runs = _main[page + 511];
             var maxRuns = character ? (511 - 4) / 5 : (511 - 4) / 17;
             if (runs > maxRuns) runs = (byte)maxRuns;
+            if ((character ? _chpx.Count : _papx.Count) + runs > MaxFkpEntries) break;
+            Guard.ConsumeWork(runs);
             for (var r = 0; r < runs; r++)
             {
                 uint start = U32(_main, page + r * 4), end = U32(_main, page + (r + 1) * 4);
@@ -398,7 +404,7 @@ internal sealed class DocReader : IPageSource
     ];
 
     /// <param name="styleRun">the paragraph style's run properties: bold/italic operands 0x80 / 0x81 are relative to it</param>
-    private void ApplyChar(RunProps r, ReadOnlySpan<byte> grpprl, RunProps styleRun, out bool hidden, int depth = 0)
+    private void ApplyChar(RunProps r, ReadOnlySpan<byte> grpprl, RunProps styleRun, out bool hidden, int depth = 0, HashSet<int>? visited = null)
     {
         Guard.Deeper();
         hidden = false;
@@ -409,13 +415,17 @@ internal sealed class DocReader : IPageSource
             {
                 case 0x4A30: // character style: its properties go in before the remaining direct ones
                     var style = I16(o) is var id && id >= 0 && id < _styles.Length ? _styles[id] : null;
-                    if (style is { Paragraph: false } && depth < 10) ApplyChar(r, style.Chpx, styleRun, out _, depth + 1);   // a style may name itself
+                    if (style is { Paragraph: false } && depth < 10)
+                    {
+                        visited ??= [];
+                        if (visited.Count < 32 && visited.Add(id)) ApplyChar(r, style.Chpx, styleRun, out _, depth + 1, visited);
+                    }
                     break;
                 case 0x0835: r.Bold = Toggle(o[0], styleRun.Bold); break;
                 case 0x0836: r.Italic = Toggle(o[0], styleRun.Italic); break;
                 case 0x2A3E: r.Underline = o[0] != 0; break;
-                case 0x4A43: r.Size = (ushort)I16(o) / 2f; break;
-                case 0x4A4F: r.Font = FontName((ushort)I16(o)); break;
+                case 0x4A43: r.Size = Math.Clamp((ushort)I16(o) / 2f, 1f, 1000f); break;
+                case 0x4A4F: r.Font = Guard.ClampFontName(FontName((ushort)I16(o))); break;
                 case 0x2A42: r.Color = new SKColor(0xFF000000 | IndexedColors[Math.Min((int)o[0], IndexedColors.Length - 1)]); break;
                 case 0x6870: r.Color = o[3] == 0xFF ? SKColors.Black : new SKColor(o[0], o[1], o[2]); break;
                 case 0x083C or 0x0800: hidden |= Toggle(o[0], false); break; // hidden text, deleted revision
@@ -441,16 +451,25 @@ internal sealed class DocReader : IPageSource
         var cells = new List<Cell>();
         var cellBlocks = new List<Block>();
 
+        const int MaxParagraphSegments = 4096;
+        const int MaxPendingCellBlocks = 2000;
+        const int MaxRowCells = 256;
+
         void FlushText()
         {
-            if (text.Length > 0) segments.Add((text.ToString(), textChpx));
-            text.Clear();
+            if (text.Length > 0)
+            {
+                if (segments.Count < MaxParagraphSegments) segments.Add((text.ToString(), textChpx));
+                text.Clear();
+            }
         }
 
+        var processed = 0;
         foreach (var (cpStart, cpEnd, fcStart, compressed) in _pieces)
         {
             for (var cp = cpStart; cp < cpEnd && cp < _textLength; cp++)
             {
+                if ((++processed & 1023) == 0) Guard.Check();
                 if (budget-- <= 0) break;
                 var fc = fcStart + (cp - cpStart) * (compressed ? 1 : 2);
                 if (fc < 0 || fc + (compressed ? 1 : 2) > _main.Length) yield break;
@@ -459,6 +478,7 @@ internal sealed class DocReader : IPageSource
 
                 if (ch is '\r' or (char)7)
                 {
+                    Guard.ConsumeWork();
                     FlushText();
                     var papx = FindPapx((uint)fc);
                     var (styleP, styleR) = ResolveStyle(papx >= 0 ? _papx[papx].Istd : 0);
@@ -475,12 +495,20 @@ internal sealed class DocReader : IPageSource
                         yield return paragraph;
                         continue;
                     }
-                    if (ch == '\r') { cellBlocks.Add(paragraph); continue; }
+                    if (ch == '\r')
+                    {
+                        cellBlocks.Add(paragraph);
+                        if (cellBlocks.Count >= MaxPendingCellBlocks)
+                            foreach (var orphan in FlushOrphans()) yield return orphan;
+                        continue;
+                    }
                     if (!state.RowEnd)
                     {
                         cellBlocks.Add(paragraph);
                         cells.Add(new Cell { Blocks = [.. cellBlocks] });
                         cellBlocks.Clear();
+                        if (cells.Count >= MaxRowCells)
+                            foreach (var orphan in FlushOrphans()) yield return orphan;
                         continue;
                     }
                     // row mark: its properties carry the row's column boundaries and cell borders
@@ -498,9 +526,18 @@ internal sealed class DocReader : IPageSource
                 var chpx = FindChpx((uint)fc);
                 switch (ch)
                 {
-                    case '\t': FlushText(); segments.Add((new TabInline { Props = null! }, chpx)); break;
-                    case (char)0x0B: FlushText(); segments.Add((new BreakInline { Props = null! }, chpx)); break;
-                    case (char)0x0C: FlushText(); segments.Add((new BreakInline { Props = null!, Page = true }, chpx)); break;
+                    case '\t':
+                        FlushText();
+                        if (segments.Count < MaxParagraphSegments) { Guard.ConsumeWork(); segments.Add((new TabInline { Props = null! }, chpx)); }
+                        break;
+                    case (char)0x0B:
+                        FlushText();
+                        if (segments.Count < MaxParagraphSegments) { Guard.ConsumeWork(); segments.Add((new BreakInline { Props = null! }, chpx)); }
+                        break;
+                    case (char)0x0C:
+                        FlushText();
+                        if (segments.Count < MaxParagraphSegments) { Guard.ConsumeWork(); segments.Add((new BreakInline { Props = null!, Page = true }, chpx)); }
+                        break;
                     case (char)0x1E: Append('-'); break;
                     case >= ' ': Append(ch); break;
                 }
@@ -508,7 +545,7 @@ internal sealed class DocReader : IPageSource
                 void Append(char value)
                 {
                     if (chpx != textChpx) { FlushText(); textChpx = chpx; }
-                    text.Append(value);
+                    if (segments.Count < MaxParagraphSegments) text.Append(value);
                 }
             }
         }
@@ -587,12 +624,13 @@ internal sealed class DocReader : IPageSource
             }
         }
         if (table.Grid.Length == 0) table.Grid = new float[Math.Max(1, cells.Count)];
-        while (row.Cells.Count > table.Grid.Length && row.Cells.Count > 1)
+        var targetCols = Math.Max(1, table.Grid.Length);
+        if (row.Cells.Count > targetCols)
         {
-            // more cell marks than declared columns: fold the surplus into the last declared cell
-            var last = row.Cells[^1];
-            row.Cells.RemoveAt(row.Cells.Count - 1);
-            row.Cells[^1].Blocks.AddRange(last.Blocks);
+            // more cell marks than declared columns: fold the surplus into the last declared cell in one pass
+            var last = row.Cells[targetCols - 1];
+            for (var i = targetCols; i < row.Cells.Count; i++) last.Blocks.AddRange(row.Cells[i].Blocks);
+            row.Cells.RemoveRange(targetCols, row.Cells.Count - targetCols);
         }
         return table;
     }

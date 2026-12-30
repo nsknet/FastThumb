@@ -16,7 +16,11 @@ namespace FastThumb.Words;
 internal static partial class MarkdownReader
 {
     private const string Sans = "Arial", Mono = "Courier New";
-    private const int MaxNesting = 32;                     // block quotes / lists deeper than this are read as text
+    private const int MaxNesting = 12;                     // block quotes / lists deeper than this are read as text
+    private const int MaxTableColumns = 64;
+    private const int MaxTableCells = 50_000;
+    private const int MaxCodeBlockLines = 200;
+    private const int MaxLinkDepth = 8;
     private const float BodySize = 11f, ListIndent = 20f;
     private static readonly SKColor Ink = new(0xFF1F2328), Muted = new(0xFF59636E), Link = new(0xFF0969DA),
         Shade = new(0xFFF6F8FA), Rule = new(0xFFD1D9E0);
@@ -52,6 +56,7 @@ internal static partial class MarkdownReader
 
             for (var i = 0; i < lines.Count;)
             {
+                Guard.ConsumeWork();
                 var line = lines[i];
                 var indent = Indent(line);
                 var t = line.TrimStart(' ');
@@ -76,6 +81,7 @@ internal static partial class MarkdownReader
                 {
                     paragraph.Add(t);
                     i++;
+                    if (paragraph.Count >= 2000) foreach (var b in Flush(paragraph)) yield return b;
                     continue;
                 }
                 foreach (var b in Flush(paragraph)) yield return b;
@@ -85,9 +91,17 @@ internal static partial class MarkdownReader
                 {
                     var code = new List<string>();
                     for (; i < lines.Count && (Indent(lines[i]) >= 4 || lines[i].Trim().Length == 0); i++)
+                    {
+                        Guard.ConsumeWork();
                         code.Add(lines[i].Length >= 4 ? lines[i][4..] : "");
+                        if (code.Count >= MaxCodeBlockLines)
+                        {
+                            yield return CodeBlock(code);
+                            code.Clear();
+                        }
+                    }
                     while (code.Count > 0 && code[^1].Trim().Length == 0) code.RemoveAt(code.Count - 1);
-                    yield return CodeBlock(code);
+                    if (code.Count > 0) yield return CodeBlock(code);
                     yield return Spacer();
                     continue;
                 }
@@ -95,23 +109,32 @@ internal static partial class MarkdownReader
                 if (Fence().Match(t) is { Success: true } fence)
                 {
                     var marker = fence.Groups[1].Value;
+                    var highlighter = Highlighter.For(t[marker.Length..]);
                     var code = new List<string>();
+                    var emitted = false;
                     i++;
                     while (i < lines.Count)
                     {
+                        Guard.ConsumeWork();
                         var l = lines[i++];
                         var lt = l.TrimStart(' ');
                         if (Indent(l) < 4 && lt.StartsWith(marker, StringComparison.Ordinal) && lt.TrimEnd().All(c => c == marker[0])) break;
                         code.Add(StripIndent(l, indent));
+                        if (code.Count >= MaxCodeBlockLines)
+                        {
+                            yield return CodeBlock(code, highlighter);
+                            code.Clear();
+                            emitted = true;
+                        }
                     }
-                    yield return CodeBlock(code, Highlighter.For(t[marker.Length..]));
+                    if (code.Count > 0 || !emitted) yield return CodeBlock(code, highlighter);
                     yield return Spacer();
                     continue;
                 }
 
                 if (Atx().Match(t) is { Success: true } atx)
                 {
-                    var content = ClosingHashes().Replace(atx.Groups[2].Value.Trim(), "").Trim();
+                    var content = StripClosingHashes(atx.Groups[2].Value.Trim());
                     yield return Heading(content, atx.Groups[1].Length);
                     i++;
                     continue;
@@ -133,6 +156,7 @@ internal static partial class MarkdownReader
                     var quoted = new List<string>();
                     while (i < lines.Count)
                     {
+                        Guard.ConsumeWork();
                         var l = lines[i];
                         var lt = l.TrimStart(' ');
                         if (Indent(l) < 4 && lt.StartsWith('>')) quoted.Add(lt.Length > 1 && lt[1] == ' ' ? lt[2..] : lt[1..]);
@@ -140,9 +164,11 @@ internal static partial class MarkdownReader
                         else break;
                         i++;
                     }
-                    var blocks = Parse(quoted, depth + 1).ToList();
-                    Shift(blocks, 14, recolor: Muted);
-                    foreach (var b in blocks) yield return b;
+                    foreach (var b in Parse(quoted, depth + 1))
+                    {
+                        ShiftOne(b, 14, recolor: Muted);
+                        yield return b;
+                    }
                     continue;
                 }
 
@@ -151,19 +177,25 @@ internal static partial class MarkdownReader
                     var contentIndent = indent + markerWidth;
                     var item = new List<string> { t.Length > markerWidth ? t[markerWidth..] : "" };
                     i++;
-                    var blank = false;
+                    var pendingBlanks = 0;
+                    var hadInternalBlank = false;
                     while (i < lines.Count)
                     {
+                        Guard.ConsumeWork();
                         var l = lines[i];
-                        if (l.Trim().Length == 0) { item.Add(""); blank = true; i++; continue; }
-                        if (Indent(l) >= contentIndent) { item.Add(l[contentIndent..]); blank = false; i++; continue; }
+                        if (l.Trim().Length == 0) { pendingBlanks++; i++; continue; }
+                        if (Indent(l) >= contentIndent)
+                        {
+                            if (pendingBlanks > 0) { hadInternalBlank = true; item.Add(""); pendingBlanks = 0; }
+                            item.Add(l[contentIndent..]);
+                            i++;
+                            continue;
+                        }
                         var lt = l.TrimStart(' ');
-                        if (!blank && !StartsBlock(lt, interrupting: false)) { item.Add(lt); i++; continue; }  // lazy line; any marker starts a sibling
+                        if (pendingBlanks == 0 && !StartsBlock(lt, interrupting: false)) { item.Add(lt); i++; continue; }  // lazy line; any marker starts a sibling
                         break;
                     }
-                    var loose = false;
-                    while (item.Count > 1 && item[^1].Length == 0) { item.RemoveAt(item.Count - 1); loose = true; }
-                    loose |= item.Contains("");
+                    var loose = pendingBlanks > 0 || hadInternalBlank;
 
                     if (key != listKey) { listKey = key; listNumber = number; } else listNumber++;
                     foreach (var b in ListItem(item, key, listNumber, loose, depth)) yield return b;
@@ -174,8 +206,17 @@ internal static partial class MarkdownReader
                 {
                     i += 2;
                     var rows = new List<List<string>>();
+                    var maxRows = Math.Max(1, MaxTableCells / Math.Max(1, columns.Count));
                     while (i < lines.Count && lines[i].Trim().Length > 0 && !StartsBlock(lines[i].TrimStart(' '), interrupting: true))
-                        rows.Add(SplitRow(lines[i++]));
+                    {
+                        Guard.ConsumeWork();
+                        if (rows.Count < maxRows)
+                        {
+                            Guard.ConsumeCells(columns.Count);
+                            rows.Add(SplitRow(lines[i], columns.Count));
+                        }
+                        i++;
+                    }
                     yield return BuildTable(columns, rows);
                     yield return Spacer();
                     continue;
@@ -272,22 +313,48 @@ internal static partial class MarkdownReader
         {
             var task = TaskBox().Match(lines[0]);
             if (task.Success) lines[0] = lines[0][task.Length..];
-            var blocks = Parse(lines, depth + 1).ToList();
-            if (blocks.Count == 0 || blocks[0] is not Paragraph { Props.Bullet: null } first)
-            {
-                first = new Paragraph { Props = new ParaProps(), MarkProps = Body };
-                first.Inlines.Add(new TextInline { Props = Body, Text = " " });
-                blocks.Insert(0, first);
-            }
-            if (!loose)
-                foreach (var p in blocks.OfType<Paragraph>()) p.Props.SpaceAfter = Math.Min(p.Props.SpaceAfter, 3);
-            Shift(blocks, ListIndent, recolor: null);
-            first.Props.FirstLine = -ListIndent;
-            first.Props.Bullet = task.Success
+            var bullet = task.Success
                 ? (task.Groups[1].Value == " " ? "□" : "■")   // WGL4 glyphs: present in Arial and Liberation Sans
                 : key.Length == 1 ? (depth % 2 == 0 ? "•" : "◦") : number + key[^1..];
-            first.Props.BulletProps = Body;
-            return blocks;
+
+            var firstEmitted = false;
+            foreach (var block in Parse(lines, depth + 1))
+            {
+                if (!firstEmitted)
+                {
+                    firstEmitted = true;
+                    if (block is Paragraph { Props.Bullet: null } first)
+                    {
+                        if (!loose) first.Props.SpaceAfter = Math.Min(first.Props.SpaceAfter, 3);
+                        ShiftOne(first, ListIndent, recolor: null);
+                        first.Props.FirstLine = -ListIndent;
+                        first.Props.Bullet = bullet;
+                        first.Props.BulletProps = Body;
+                        yield return first;
+                        continue;
+                    }
+                    var synth = new Paragraph
+                    {
+                        Props = new ParaProps { IndentLeft = ListIndent, FirstLine = -ListIndent, Bullet = bullet, BulletProps = Body, SpaceAfter = loose ? 0 : 0 },
+                        MarkProps = Body,
+                    };
+                    synth.Inlines.Add(new TextInline { Props = Body, Text = " " });
+                    yield return synth;
+                }
+                if (!loose && block is Paragraph p) p.Props.SpaceAfter = Math.Min(p.Props.SpaceAfter, 3);
+                ShiftOne(block, ListIndent, recolor: null);
+                yield return block;
+            }
+            if (!firstEmitted)
+            {
+                var synth = new Paragraph
+                {
+                    Props = new ParaProps { IndentLeft = ListIndent, FirstLine = -ListIndent, Bullet = bullet, BulletProps = Body },
+                    MarkProps = Body,
+                };
+                synth.Inlines.Add(new TextInline { Props = Body, Text = " " });
+                yield return synth;
+            }
         }
 
         private Table BuildTable(List<(string Text, Align Align)> header, List<List<string>> rows)
@@ -321,14 +388,22 @@ internal static partial class MarkdownReader
         /// <summary>The header columns if lines[i] is a table header followed by a matching delimiter row.</summary>
         private static List<(string, Align)>? TableStart(IReadOnlyList<string> lines, int i)
         {
-            if (i + 1 >= lines.Count || !lines[i].Contains('|') || !DelimiterRow().IsMatch(lines[i + 1])) return null;
-            var header = SplitRow(lines[i]);
-            var delimiters = SplitRow(lines[i + 1]);
+            if (i + 1 >= lines.Count || !lines[i].Contains('|') || !IsDelimiterRow(lines[i + 1].AsSpan())) return null;
+            var header = SplitRow(lines[i], MaxTableColumns + 1);
+            var delimiters = SplitRow(lines[i + 1], MaxTableColumns + 1);
             if (header.Count != delimiters.Count) return null;
-            return header.Zip(delimiters, (h, d) => (h, d.StartsWith(':') && d.EndsWith(':') ? Align.Center : d.EndsWith(':') ? Align.Right : Align.Left)).ToList();
+            var count = Math.Min(header.Count, MaxTableColumns);
+            var result = new List<(string, Align)>(count);
+            for (var c = 0; c < count; c++)
+            {
+                var d = delimiters[c];
+                var align = d.StartsWith(':') && d.EndsWith(':') ? Align.Center : d.EndsWith(':') ? Align.Right : Align.Left;
+                result.Add((header[c], align));
+            }
+            return result;
         }
 
-        private static List<string> SplitRow(string line)
+        private static List<string> SplitRow(string line, int maxCells = MaxTableColumns)
         {
             var t = line.Trim();
             if (t.StartsWith('|')) t = t[1..];
@@ -341,29 +416,76 @@ internal static partial class MarkdownReader
                 var c = t[k];
                 if (c == '\\' && k + 1 < t.Length && t[k + 1] == '|') { cell.Append('|'); k++; }
                 else if (c == '`') { code = !code; cell.Append(c); }
-                else if (c == '|' && !code) { cells.Add(cell.ToString().Trim()); cell.Clear(); }
+                else if (c == '|' && !code)
+                {
+                    cells.Add(cell.ToString().Trim());
+                    cell.Clear();
+                    if (cells.Count >= maxCells) return cells;
+                }
                 else cell.Append(c);
             }
             cells.Add(cell.ToString().Trim());
             return cells;
         }
 
-        /// <summary>Indents blocks (quote and list content) and optionally greys their text.</summary>
-        private static void Shift(List<Block> blocks, float amount, SKColor? recolor)
+        /// <summary>Indents one block (quote or list content) and optionally greys its text.</summary>
+        private static void ShiftOne(Block block, float amount, SKColor? recolor)
         {
-            foreach (var block in blocks)
-            {
-                if (block is Table table) { table.Indent += amount; continue; }
-                if (block is not Paragraph p) continue;
-                p.Props.IndentLeft += amount;
-                if (recolor is not { } color) continue;
-                foreach (var inline in p.Inlines)
-                    if (inline.Props.Color == Ink) { inline.Props = inline.Props.Clone(); inline.Props.Color = color; }
-            }
+            if (block is Table table) { table.Indent += amount; return; }
+            if (block is not Paragraph p) return;
+            p.Props.IndentLeft += amount;
+            if (recolor is not { } color) return;
+            foreach (var inline in p.Inlines)
+                if (inline.Props.Color == Ink) { inline.Props = inline.Props.Clone(); inline.Props.Color = color; }
         }
     }
 
     // ---- block helpers --------------------------------------------------------------------------
+
+    /// <summary>Linear-time replacement for stripping ATX closing hashes (avoids regex backtracking on runs of spaces).</summary>
+    private static string StripClosingHashes(string s)
+    {
+        var end = s.Length;
+        while (end > 0 && s[end - 1] == ' ') end--;
+        var hashEnd = end;
+        while (end > 0 && s[end - 1] == '#') end--;
+        if (end == hashEnd) return s.Trim();
+        if (end == 0) return "";
+        if (s[end - 1] == ' ')
+        {
+            while (end > 0 && s[end - 1] == ' ') end--;
+            return s[..end];
+        }
+        return s.Trim();
+    }
+
+    /// <summary>Linear-time check for GFM table delimiter rows: optional |, cells of :?-+:? separated by |, optional |.</summary>
+    private static bool IsDelimiterRow(ReadOnlySpan<char> line)
+    {
+        var i = 0;
+        var len = line.Length;
+        if (len == 0) return false;
+        if (line[i] == '|') i++;
+        var cells = 0;
+        while (i < len)
+        {
+            while (i < len && line[i] == ' ') i++;
+            if (i == len) break;
+            if (line[i] == ':') i++;
+            var dashes = 0;
+            while (i < len && line[i] == '-') { i++; dashes++; }
+            if (dashes == 0) return false;
+            if (i < len && line[i] == ':') i++;
+            while (i < len && line[i] == ' ') i++;
+            cells++;
+            if (i == len) break;
+            if (line[i] != '|') return false;
+            i++;
+            while (i < len && line[i] == ' ') i++;
+            if (i == len) break;
+        }
+        return cells > 0;
+    }
 
     private static int Indent(string line)
     {
@@ -404,25 +526,21 @@ internal static partial class MarkdownReader
 
     private const string RefDefPattern = @"^ {0,3}\[((?:[^\]\\]|\\.){1,999})\]:\s*\S";
     private const string AtxPattern = @"^(#{1,6})(?:[ ]+(.*))?$";
-    private const string ClosingHashesPattern = @"(?:^|[ ]+)#+[ ]*$";
     private const string SetextPattern = @"^(=+|-+)[ ]*$";
     private const string ThematicBreakPattern = @"^(?:(?:\*[ ]*){3,}|(?:-[ ]*){3,}|(?:_[ ]*){3,})$";
     private const string FencePattern = @"^(`{3,}(?=[^`]*$)|~{3,})";
     private const string ListMarkerPattern = @"^([-+*]|[0-9]{1,9}[.)])(?:( +)|$)";
     private const string TaskBoxPattern = @"^\[([ xX])\](?:[ ]+|$)";
-    private const string DelimiterRowPattern = @"^\|?[ ]*:?-+:?[ ]*(?:\|[ ]*:?-+:?[ ]*)*\|?[ ]*$";
     private const string HtmlBlockPattern = @"^<(!--|/?[a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>]|$)";
     private const string AlignCenterPattern = @"align\s*=\s*[""']?center";
 #if NET7_0_OR_GREATER
     [GeneratedRegex(RefDefPattern)] private static partial Regex RefDef();
     [GeneratedRegex(AtxPattern)] private static partial Regex Atx();
-    [GeneratedRegex(ClosingHashesPattern)] private static partial Regex ClosingHashes();
     [GeneratedRegex(SetextPattern)] private static partial Regex Setext();
     [GeneratedRegex(ThematicBreakPattern)] private static partial Regex ThematicBreak();
     [GeneratedRegex(FencePattern)] private static partial Regex Fence();
     [GeneratedRegex(ListMarkerPattern)] private static partial Regex ListMarker();
     [GeneratedRegex(TaskBoxPattern)] private static partial Regex TaskBox();
-    [GeneratedRegex(DelimiterRowPattern)] private static partial Regex DelimiterRow();
     [GeneratedRegex(HtmlBlockPattern)] private static partial Regex HtmlBlock();
     [GeneratedRegex(AlignCenterPattern, RegexOptions.IgnoreCase)] private static partial Regex AlignCenter();
 #else
@@ -432,8 +550,6 @@ internal static partial class MarkdownReader
     private static Regex RefDef() => s_refDef ??= Compiled(RefDefPattern);
     private static Regex? s_atx;
     private static Regex Atx() => s_atx ??= Compiled(AtxPattern);
-    private static Regex? s_closingHashes;
-    private static Regex ClosingHashes() => s_closingHashes ??= Compiled(ClosingHashesPattern);
     private static Regex? s_setext;
     private static Regex Setext() => s_setext ??= Compiled(SetextPattern);
     private static Regex? s_thematicBreak;
@@ -444,8 +560,6 @@ internal static partial class MarkdownReader
     private static Regex ListMarker() => s_listMarker ??= Compiled(ListMarkerPattern);
     private static Regex? s_taskBox;
     private static Regex TaskBox() => s_taskBox ??= Compiled(TaskBoxPattern);
-    private static Regex? s_delimiterRow;
-    private static Regex DelimiterRow() => s_delimiterRow ??= Compiled(DelimiterRowPattern);
     private static Regex? s_htmlBlock;
     private static Regex HtmlBlock() => s_htmlBlock ??= Compiled(HtmlBlockPattern);
     private static Regex? s_alignCenter;
@@ -468,9 +582,31 @@ internal static partial class MarkdownReader
 
     private sealed class InlineParser(HashSet<string> refs)
     {
+        private string _source = "";
+        private Dictionary<int, int> _brackets = null!;
+        private Dictionary<int, int> _parens = null!;
+        private Dictionary<int, List<int>> _backtickRuns = null!;
+        private int _lastCommentClose;
+
         public void Parse(string text, RunProps baseRun, List<Inline> output)
         {
-            var tokens = Tokens(text, Style.None);
+            if (text.Length == 0) return;
+            _source = text;
+            _brackets = Matching(text, '[', ']');
+            _parens = Matching(text, '(', ')');
+            _backtickRuns = new Dictionary<int, List<int>>();
+            for (var k = 0; k < text.Length;)
+            {
+                if (text[k] != '`') { k++; continue; }
+                var start = k;
+                while (k < text.Length && text[k] == '`') k++;
+                if (start > 0 && text[start - 1] == '\\') continue;
+                if (!_backtickRuns.TryGetValue(k - start, out var list)) _backtickRuns[k - start] = list = [];
+                list.Add(start);
+            }
+            _lastCommentClose = text.LastIndexOf("-->", StringComparison.Ordinal);
+
+            var tokens = Tokens(0, text.Length, Style.None, 0);
             var cache = new Dictionary<Style, RunProps>();
             var pending = new StringBuilder();
             var pendingStyle = Style.None;
@@ -513,39 +649,42 @@ internal static partial class MarkdownReader
             }
         }
 
-        /// <summary>Scans text into tokens and resolves emphasis; links recurse on their (shorter) text.</summary>
-        private List<Token> Tokens(string text, Style style)
+        private int FindClosingBackticks(int length, int afterIndex, int endLimit)
+        {
+            if (!_backtickRuns.TryGetValue(length, out var positions)) return -1;
+            int lo = 0, hi = positions.Count - 1, ans = -1;
+            while (lo <= hi)
+            {
+                var mid = (lo + hi) >> 1;
+                if (positions[mid] > afterIndex) { ans = positions[mid]; hi = mid - 1; }
+                else lo = mid + 1;
+            }
+            return ans >= 0 && ans + length <= endLimit ? ans : -1;
+        }
+
+        /// <summary>Scans a slice of <see cref="_source"/> into tokens and resolves emphasis; links recurse on indices without copying.</summary>
+        private List<Token> Tokens(int start, int end, Style style, int depth)
         {
             Guard.Deeper();
+            var text = _source;
             var tokens = new List<Token>();
             var buffer = new StringBuilder();
-            var brackets = Matching(text, '[', ']');
-            var parens = Matching(text, '(', ')');
-            var backtickRuns = new Dictionary<int, Queue<int>>();
-            for (var k = 0; k < text.Length;)
-            {
-                if (text[k] != '`') { k++; continue; }
-                var start = k;
-                while (k < text.Length && text[k] == '`') k++;
-                if (start > 0 && text[start - 1] == '\\') continue;
-                if (!backtickRuns.TryGetValue(k - start, out var queue)) backtickRuns[k - start] = queue = new Queue<int>();
-                queue.Enqueue(start);
-            }
 
             void Literal() { if (buffer.Length > 0) tokens.Add(new Token { Text = buffer.ToString(), Style = style }); buffer.Clear(); }
-            void Add(Token token) { Literal(); tokens.Add(token); }
+            void Add(Token token) { Literal(); Guard.ConsumeWork(); tokens.Add(token); }
 
-            var i = 0;
-            while (i < text.Length)
+            var i = start;
+            while (i < end)
             {
+                if (((i - start) & 1023) == 0) Guard.Check();
                 var c = text[i];
                 switch (c)
                 {
-                    case '\\' when i + 1 < text.Length && text[i + 1] == '\n':
+                    case '\\' when i + 1 < end && text[i + 1] == '\n':
                         Add(new Token { Break = true });
                         i += 2;
                         continue;
-                    case '\\' when i + 1 < text.Length && text[i + 1] < 128 && IsPunctuation(text[i + 1]):
+                    case '\\' when i + 1 < end && text[i + 1] < 128 && IsPunctuation(text[i + 1]):
                         buffer.Append(text[i + 1]);
                         i += 2;
                         continue;
@@ -553,13 +692,8 @@ internal static partial class MarkdownReader
                     case '`':
                         {
                             var n = 0;
-                            while (i + n < text.Length && text[i + n] == '`') n++;
-                            var close = -1;
-                            if (backtickRuns.TryGetValue(n, out var queue))
-                            {
-                                while (queue.Count > 0 && queue.Peek() <= i) queue.Dequeue();
-                                if (queue.Count > 0) close = queue.Dequeue();
-                            }
+                            while (i + n < end && text[i + n] == '`') n++;
+                            var close = FindClosingBackticks(n, i, end);
                             if (close < 0) { buffer.Append('`', n); i += n; continue; }
                             var code = text[(i + n)..close].Replace('\n', ' ');
                             if (code.Length > 1 && code[0] == ' ' && code[^1] == ' ' && code.Trim().Length > 0) code = code[1..^1];
@@ -571,9 +705,9 @@ internal static partial class MarkdownReader
                     case '*' or '_' or '~':
                         {
                             var n = 0;
-                            while (i + n < text.Length && text[i + n] == c) n++;
-                            var before = i == 0 ? ' ' : text[i - 1];
-                            var after = i + n >= text.Length ? ' ' : text[i + n];
+                            while (i + n < end && text[i + n] == c) n++;
+                            var before = i == start ? ' ' : text[i - 1];
+                            var after = i + n >= end ? ' ' : text[i + n];
                             var left = !char.IsWhiteSpace(after) && (!IsPunctuation(after) || char.IsWhiteSpace(before) || IsPunctuation(before));
                             var right = !char.IsWhiteSpace(before) && (!IsPunctuation(before) || char.IsWhiteSpace(after) || IsPunctuation(after));
                             var token = new Token { Delim = c, Count = n, Original = n, Style = style };
@@ -585,21 +719,32 @@ internal static partial class MarkdownReader
                             continue;
                         }
 
-                    case '!' when i + 1 < text.Length && text[i + 1] == '[' && TryLink(i + 1, image: true):
-                    case '[' when TryLink(i, image: false):
+                    case '!' when depth < MaxLinkDepth && i + 1 < end && text[i + 1] == '[' && TryLink(i + 1, image: true):
+                    case '[' when depth < MaxLinkDepth && TryLink(i, image: false):
                         continue;
 
                     case '<':
                         {
+                            // handle HTML comments in linear time (O(1) rejection when no closing "-->" exists ahead)
+                            if (i + 3 < end && text[i + 1] == '!' && text[i + 2] == '-' && text[i + 3] == '-')
+                            {
+                                if (i + 4 <= _lastCommentClose)
+                                {
+                                    var searchLen = Math.Min(4096, end - (i + 4));
+                                    var commentEnd = searchLen >= 3 ? text.IndexOf("-->", i + 4, searchLen, StringComparison.Ordinal) : -1;
+                                    if (commentEnd >= 0) { i = commentEnd + 3; continue; }
+                                }
+                                break;
+                            }
                             var auto = Autolink().Match(text, i);
-                            if (auto.Success && auto.Index == i)
+                            if (auto.Success && auto.Index == i && i + auto.Length <= end)
                             {
                                 Add(new Token { Text = auto.Groups[1].Value, Style = style | Style.Link });
                                 i += auto.Length;
                                 continue;
                             }
                             var tag = InlineTag().Match(text, i);
-                            if (tag.Success && tag.Index == i)
+                            if (tag.Success && tag.Index == i && i + tag.Length <= end)
                             {
                                 if (tag.Groups[1].Value.Equals("br", StringComparison.OrdinalIgnoreCase)) Add(new Token { Break = true });
                                 i += tag.Length;
@@ -611,7 +756,7 @@ internal static partial class MarkdownReader
                     case '&':
                         {
                             var entity = Entity().Match(text, i);
-                            if (entity.Success && entity.Index == i)
+                            if (entity.Success && entity.Index == i && i + entity.Length <= end)
                             {
                                 buffer.Append(WebUtility.HtmlDecode(entity.Value));
                                 i += entity.Length;
@@ -620,20 +765,24 @@ internal static partial class MarkdownReader
                             break;
                         }
 
-                    case 'h' or 'w' when (i == 0 || char.IsWhiteSpace(text[i - 1]) || text[i - 1] is '(' or '*' or '_' or '~'):
+                    case 'h' or 'w' when (i == start || char.IsWhiteSpace(text[i - 1]) || text[i - 1] is '(' or '*' or '_' or '~'):
                         {
                             var bare = BareLink().Match(text, i);
                             if (bare.Success && bare.Index == i)
                             {
-                                var url = bare.Value.TrimEnd('?', '!', '.', ',', ':', '*', '_', '~', '\'', '"');
+                                var maxLen = Math.Min(bare.Length, end - i);
+                                var url = text.Substring(i, maxLen).TrimEnd('?', '!', '.', ',', ':', '*', '_', '~', '\'', '"');
                                 int openParens = 0, closeParens = 0;
                                 foreach (var ch in url) { if (ch == '(') openParens++; else if (ch == ')') closeParens++; }
                                 var endLen = url.Length;
                                 while (endLen > 0 && url[endLen - 1] == ')' && closeParens > openParens) { endLen--; closeParens--; }
                                 if (endLen != url.Length) url = url[..endLen];
-                                Add(new Token { Text = url, Style = style | Style.Link });
-                                i += url.Length;
-                                continue;
+                                if (url.Length > 0)
+                                {
+                                    Add(new Token { Text = url, Style = style | Style.Link });
+                                    i += url.Length;
+                                    continue;
+                                }
                             }
                             break;
                         }
@@ -644,7 +793,7 @@ internal static partial class MarkdownReader
                             while (buffer.Length > 0 && buffer[^1] == ' ') { buffer.Length--; spaces++; }
                             if (spaces >= 2) Add(new Token { Break = true }); else buffer.Append(' ');
                             i++;
-                            while (i < text.Length && text[i] == ' ') i++;
+                            while (i < end && text[i] == ' ') i++;
                             continue;
                         }
                 }
@@ -658,43 +807,83 @@ internal static partial class MarkdownReader
             // [text](dest "title"), [text][label], [text][], [text]; with image: ![alt](...)
             bool TryLink(int open, bool image)
             {
-                var close = brackets.GetValueOrDefault(open, -1);
-                if (close < 0) return false;
-                var inner = text[(open + 1)..close];
-                var end = -1;
-                if (close + 1 < text.Length && text[close + 1] == '(' && parens.GetValueOrDefault(close + 1, -1) is var p and >= 0) end = p + 1;
-                else if (close + 1 < text.Length && text[close + 1] == '[' && brackets.GetValueOrDefault(close + 1, -1) is var b and >= 0)
+                var close = _brackets.GetValueOrDefault(open, -1);
+                if (close < 0 || close >= end) return false;
+                var linkEnd = -1;
+                if (close + 1 < end && text[close + 1] == '(' && _parens.GetValueOrDefault(close + 1, -1) is var p and >= 0 && p < end)
+                    linkEnd = p + 1;
+                else if (refs.Count > 0 && close + 1 < end && text[close + 1] == '[' && _brackets.GetValueOrDefault(close + 1, -1) is var b and >= 0 && b < end)
                 {
-                    var label = text[(close + 2)..b];
-                    if (refs.Contains(Label(label.Length == 0 ? inner : label))) end = b + 1;
+                    var labelLen = b - (close + 2);
+                    var rawLen = labelLen == 0 ? close - (open + 1) : labelLen;
+                    if (rawLen <= 1000)
+                    {
+                        var raw = labelLen == 0 ? text[(open + 1)..close] : text[(close + 2)..b];
+                        if (refs.Contains(Label(raw))) linkEnd = b + 1;
+                    }
                 }
-                else if (refs.Contains(Label(inner))) end = close + 1;
-                if (end < 0) return false;
+                else if (refs.Count > 0 && close - (open + 1) <= 1000 && refs.Contains(Label(text[(open + 1)..close])))
+                    linkEnd = close + 1;
+                if (linkEnd < 0) return false;
 
                 Literal();
                 var flags = style | (image ? Style.Image : Style.Link);
-                foreach (var t in Tokens(inner, flags))
+                foreach (var t in Tokens(open + 1, close, flags, depth + 1))
                 {
                     if (image && t.Delim != 0) continue;   // alt text is plain: emphasis markers are dropped
                     if (image && !t.Break) t.Style = flags;
                     t.Open = t.Close = false;              // resolved inside the link: never matched outside it
                     tokens.Add(t);
                 }
-                i = end;
+                i = linkEnd;
                 return true;
             }
         }
 
-        /// <summary>The spec's "process emphasis" over the delimiter runs, with an openers-bottom per character.</summary>
+        /// <summary>Linear-time "process emphasis" over delimiter runs using a linked active-delimiter list and style diff arrays.</summary>
         private static void Emphasis(List<Token> tokens)
         {
-            var bottom = new Dictionary<char, int>();
-            for (var c = 0; c < tokens.Count; c++)
+            var n = tokens.Count;
+            if (n < 2) return;
+            var prev = new int[n];
+            var next = new int[n];
+            int head = -1, tail = -1;
+            for (var k = 0; k < n; k++)
             {
+                if (tokens[k].Delim == 0) { prev[k] = next[k] = -1; continue; }
+                prev[k] = tail;
+                next[k] = -1;
+                if (tail >= 0) next[tail] = k; else head = k;
+                tail = k;
+            }
+            if (head < 0) return;
+
+            void Unlink(int idx)
+            {
+                var p = prev[idx];
+                var nx = next[idx];
+                if (p >= 0) next[p] = nx; else head = nx;
+                if (nx >= 0) prev[nx] = p; else tail = p;
+                prev[idx] = next[idx] = -1;
+            }
+
+            var boldDiff = new int[n + 1];
+            var italicDiff = new int[n + 1];
+            var strikeDiff = new int[n + 1];
+            var bottoms = new int[18];
+            Array.Fill(bottoms, -1);
+
+            var steps = 0;
+            for (var c = head; c >= 0;)
+            {
+                if ((++steps & 1023) == 0) Guard.Check();
                 var closer = tokens[c];
-                if (closer.Delim == 0 || !closer.Close || closer.Count == 0) continue;
+                if (!closer.Close || closer.Count == 0) { c = next[c]; continue; }
+                var delimIdx = closer.Delim == '*' ? 0 : closer.Delim == '_' ? 1 : 2;
+                var botKey = delimIdx * 6 + (closer.Original % 3) * 2 + (closer.Open ? 1 : 0);
+                var bot = bottoms[botKey];
                 var found = -1;
-                for (var o = c - 1; o >= bottom.GetValueOrDefault(closer.Delim, 0); o--)
+                for (var o = prev[c]; o > bot; o = prev[o])
                 {
                     var opener = tokens[o];
                     if (opener.Delim != closer.Delim || !opener.Open || opener.Count == 0) continue;
@@ -706,22 +895,47 @@ internal static partial class MarkdownReader
                 }
                 if (found < 0)
                 {
-                    bottom[closer.Delim] = c;
-                    if (!closer.Open) closer.Close = false;
+                    bottoms[botKey] = c;
+                    var nextC = next[c];
+                    if (!closer.Open) { closer.Close = false; Unlink(c); }
+                    c = nextC;
                     continue;
                 }
 
                 var start = tokens[found];
                 var use = closer.Delim == '~' ? closer.Count : start.Count >= 2 && closer.Count >= 2 ? 2 : 1;
-                var flag = closer.Delim == '~' ? Style.Strike : use == 2 ? Style.Bold : Style.Italic;
-                for (var k = found + 1; k < c; k++)
+                if (closer.Delim == '~') { strikeDiff[found + 1]++; strikeDiff[c]--; }
+                else if (use == 2) { boldDiff[found + 1]++; boldDiff[c]--; }
+                else { italicDiff[found + 1]++; italicDiff[c]--; }
+
+                // unlink every delimiter strictly inside the matched pair (each visited at most once)
+                for (var k = next[found]; k >= 0 && k < c;)
                 {
-                    tokens[k].Style |= flag;
-                    if (tokens[k].Delim != 0) tokens[k].Open = tokens[k].Close = false;
+                    var nx = next[k];
+                    tokens[k].Open = tokens[k].Close = false;
+                    Unlink(k);
+                    k = nx;
                 }
                 start.Count -= use;
                 closer.Count -= use;
-                if (closer.Count > 0) c--;                 // the rest of this closer may close an earlier opener
+                if (start.Count == 0) Unlink(found);
+                if (closer.Count == 0)
+                {
+                    var nextC = next[c];
+                    Unlink(c);
+                    c = nextC;
+                }
+            }
+
+            int b = 0, it = 0, st = 0;
+            for (var k = 0; k < n; k++)
+            {
+                b += boldDiff[k];
+                it += italicDiff[k];
+                st += strikeDiff[k];
+                if (b > 0) tokens[k].Style |= Style.Bold;
+                if (it > 0) tokens[k].Style |= Style.Italic;
+                if (st > 0) tokens[k].Style |= Style.Strike;
             }
         }
 
@@ -743,7 +957,7 @@ internal static partial class MarkdownReader
     }
 
     private const string AutolinkPattern = @"\G<([a-zA-Z][a-zA-Z0-9+.\-]{1,31}:[^\s<>]*|[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~\-]+@[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)>";
-    private const string InlineTagPattern = @"\G(?:<!--[\s\S]{0,4096}?-->|</?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?/?>)";   // bounded: linear on unclosed tags
+    private const string InlineTagPattern = @"\G</?([a-zA-Z][a-zA-Z0-9-]*)(?:\s[^<>]*)?/?>";
     private const string EntityPattern = @"\G&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[a-zA-Z][a-zA-Z0-9]{1,31});";
     private const string BareLinkPattern = @"\G(?:https?://|www\.)[^\s<]+";
 #if NET7_0_OR_GREATER

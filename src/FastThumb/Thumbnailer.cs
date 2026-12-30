@@ -601,6 +601,13 @@ internal static class Thumbnailer
                 return MaterializeVips(managed, request.MaxPixels, parallel, dropOpaqueAlpha, readIcc, request.MaxIccBytes);
         }
 
+        // Inflate gzipped SVG (.svgz) here too so ClippingPath and every other entry point share one gate.
+        if (data.Length >= 2 && data[0] == 0x1F && data[1] == 0x8B)
+            data = ManagedImages.Inflated(data, SvgLimits.MaxSvgBytes);
+
+        // Pre-screen SVG markup before libvips/librsvg parses XML/CSS.
+        if (SvgLimits.IsSvg(data)) SvgLimits.CheckMarkup(data);
+
         VipsInit.Ensure();
         var maxPixels = request.MaxPixels;
         NetVips.Image? image = null;
@@ -614,19 +621,13 @@ internal static class Thumbnailer
         try
         {
             CheckPixels(image.Width, image.Height, maxPixels);
-            // librsvg cannot be stopped once it draws: what would take it minutes is refused here
-            if (SvgLimits.IsSvg(data)) SvgLimits.Check(data, image.Width, image.Height);
+            VipsInit.CheckBandsAndBytes(image, maxPixels);
+            // Authoritative check via libvips' chosen loader (zero sniffer differential with librsvg).
+            if (SvgLimits.IsSvgLoader(image)) SvgLimits.Check(data, image.Width, image.Height);
 
             // Single-strip LZW/Deflate TIFFs (e.g. 25 MP RGB = 75 MB) exceed libvips' default 50 MB strip cap even though
-            // MaxInputBytes and MaxPixels have already been checked above: re-open with unlimited=true.
-            var bytesPerSample = image.Format switch
-            {
-                NetVips.Enums.BandFormat.Uchar or NetVips.Enums.BandFormat.Char => 1,
-                NetVips.Enums.BandFormat.Ushort or NetVips.Enums.BandFormat.Short => 2,
-                NetVips.Enums.BandFormat.Double or NetVips.Enums.BandFormat.Complex => 8,
-                NetVips.Enums.BandFormat.Dpcomplex => 16,
-                _ => 4,
-            };
+            // MaxInputBytes, MaxPixels and band/byte limits have already been checked above: re-open with unlimited=true.
+            var bytesPerSample = VipsInit.BytesPerSample(image.Format);
             if ((long)image.Width * image.Height * image.Bands * bytesPerSample > 50L * 1024 * 1024
                 && TiffWalker.IsStandard(data))
             {

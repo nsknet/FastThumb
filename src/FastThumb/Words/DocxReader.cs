@@ -16,11 +16,16 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     private static readonly XNamespace Rel = "http://schemas.openxmlformats.org/package/2006/relationships";
 
     private readonly ZipArchive? _zip;
-    private readonly Dictionary<string, string>? _flatText;      // Flat OPC: part name -> XML text
+    private readonly Dictionary<string, XElement>? _flatXml;     // Flat OPC / WordML: part name -> parsed XML root
     private readonly Dictionary<string, byte[]>? _flatBinary;    // Flat OPC: part name -> bytes
-    private readonly string _documentXml;
+    private readonly string? _documentXml;
+    private readonly XElement? _documentElement;
     private readonly Dictionary<string, StyleDef> _styles = new(StringComparer.Ordinal);
     private readonly Dictionary<string, (ParaProps P, RunProps R)> _resolved = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CharStyleDelta> _charStyles = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SKImage?> _imagesByPart = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<XElement> _visitedShapes = [];
+    private readonly HashSet<XElement> _visitedTextBoxes = [];
     private readonly ParaProps _defaultPara = new();
     private readonly RunProps _defaultRun = new();
     private string? _defaultParaStyle;
@@ -39,22 +44,32 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     public PageSetup Page { get; }
 
     private sealed record StyleDef(string? BasedOn, XElement? PPr, XElement? RPr, XElement? TblPr);
+    private sealed class CharStyleDelta { public string? Font; public float? Size; public bool? Bold, Italic, Underline; public SKColor? Color; }
 
-    public DocxReader(Stream docx) : this(new ZipArchive(docx, ZipArchiveMode.Read, leaveOpen: true), null, null) { }
+    public DocxReader(Stream docx) : this(Guard.OpenZip(docx, leaveOpen: true), null, null) { }
 
     /// <summary>Flat OPC: the whole package as one XML file (pkg:package / pkg:part).</summary>
     public static DocxReader FromFlatOpc(string xml)
     {
         XNamespace pkg = "http://schemas.microsoft.com/office/2006/xmlPackage";
-        var text = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var parts = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase);
         var binary = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         foreach (var part in Guard.ParseXml(xml).Root!.Elements(pkg + "part"))
         {
+            Guard.Check();
             var name = ((string?)part.Attribute(pkg + "name") ?? "").TrimStart('/');
-            if (part.Element(pkg + "xmlData")?.Elements().FirstOrDefault() is { } content) text[name] = content.ToString(SaveOptions.DisableFormatting);
-            else if (part.Element(pkg + "binaryData") is { } data) binary[name] = Convert.FromBase64String(data.Value);
+            if (part.Element(pkg + "xmlData")?.Elements().FirstOrDefault() is { } content) parts[name] = content;
+            else if (part.Element(pkg + "binaryData") is { } data)
+            {
+                var raw = data.Value;
+                if ((long)raw.Length * 3 / 4 > Guard.MaxPartBytes)
+                    throw new ResourceLimitExceededException("An embedded Flat OPC binary part is too large.");
+                var decoded = Convert.FromBase64String(raw);
+                Guard.ConsumeDecompressed(decoded.Length);
+                binary[name] = decoded;
+            }
         }
-        return new DocxReader(null, text, binary);
+        return new DocxReader(null, parts, binary);
     }
 
     /// <summary>
@@ -64,18 +79,27 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     public static DocxReader FromWordMl(string xml)
     {
         xml = xml.Replace("http://schemas.microsoft.com/office/word/2003/wordml", W.NamespaceName);
-        var text = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["word/document.xml"] = xml };
-        if (Guard.ParseXml(xml).Root?.Element(W + "styles") is { } styles) text["word/styles.xml"] = styles.ToString(SaveOptions.DisableFormatting);
-        return new DocxReader(null, text, new Dictionary<string, byte[]>());
+        var root = Guard.ParseXml(xml).Root ?? throw new InvalidDataException("Word XML root not found");
+        var parts = new Dictionary<string, XElement>(StringComparer.OrdinalIgnoreCase) { ["word/document.xml"] = root };
+        if (root.Element(W + "styles") is { } styles) parts["word/styles.xml"] = styles;
+        return new DocxReader(null, parts, new Dictionary<string, byte[]>());
     }
 
-    private DocxReader(ZipArchive? zip, Dictionary<string, string>? flatText, Dictionary<string, byte[]>? flatBinary)
+    private DocxReader(ZipArchive? zip, Dictionary<string, XElement>? flatXml, Dictionary<string, byte[]>? flatBinary)
     {
         _zip = zip;
-        _flatText = flatText;
+        _flatXml = flatXml;
         _flatBinary = flatBinary;
-        _documentXml = ReadText("word/document.xml") ?? throw new InvalidDataException("word/document.xml not found");
-        Page = ReadPageSetup(_documentXml);
+        if (_flatXml != null)
+        {
+            _documentElement = _flatXml.GetValueOrDefault("word/document.xml") ?? throw new InvalidDataException("word/document.xml not found");
+            Page = ReadPageSetup(_documentElement);
+        }
+        else
+        {
+            _documentXml = ReadText("word/document.xml") ?? throw new InvalidDataException("word/document.xml not found");
+            Page = ReadPageSetup(_documentXml);
+        }
         LoadStyles();
         ReadStoryReferences();
     }
@@ -84,11 +108,32 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
 
     private string? ReadText(string name)
     {
-        if (_flatText != null) return _flatText.GetValueOrDefault(name);
-        var entry = _zip!.GetEntry(name);
+        var entry = _zip?.GetEntry(name);
         if (entry == null) return null;
         using var reader = new StreamReader(Guard.Open(entry));
         return reader.ReadToEnd();
+    }
+
+    private XElement? ReadXml(string name)
+    {
+        if (_flatXml != null) return _flatXml.GetValueOrDefault(name);
+        var entry = _zip?.GetEntry(name);
+        if (entry == null) return null;
+        using var stream = Guard.Open(entry);
+        return Guard.LoadXml(stream).Root;
+    }
+
+    private static PageSetup ReadPageSetup(XElement document)
+    {
+        var sect = document.Descendants(W + "sectPr").FirstOrDefault();
+        if (sect == null) return PageSetup.Default;
+        var size = sect.Element(W + "pgSz");
+        var margin = sect.Element(W + "pgMar");
+        var d = PageSetup.Default;
+        return new PageSetup(
+            Math.Abs(Twips(size?.Attribute(W + "w"), d.Width)), Math.Abs(Twips(size?.Attribute(W + "h"), d.Height)),
+            Math.Abs(Twips(margin?.Attribute(W + "top"), d.Top)), Math.Abs(Twips(margin?.Attribute(W + "right"), d.Right)),
+            Math.Abs(Twips(margin?.Attribute(W + "bottom"), d.Bottom)), Math.Abs(Twips(margin?.Attribute(W + "left"), d.Left)));
     }
 
     /// <summary>
@@ -141,7 +186,27 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
 
     private void ReadStoryReferences()
     {
-        var at = _documentXml.IndexOf("<w:sectPr", StringComparison.Ordinal);
+        if (_documentElement != null)
+        {
+            var sect = _documentElement.Descendants(W + "sectPr").FirstOrDefault();
+            if (sect == null) return;
+            _titlePage = sect.Element(W + "titlePg") != null;
+            foreach (var element in sect.Elements())
+            {
+                if (element.Name == W + "headerReference" || element.Name == W + "footerReference")
+                {
+                    var kind = element.Name == W + "headerReference" ? "header" : "footer";
+                    var type = (string?)element.Attribute(W + "type") ?? "";
+                    var id = (string?)element.Attribute(R + "id") ?? "";
+                    if (Relationships("document.xml").TryGetValue(id, out var target)) _storyParts[kind + "-" + type] = target;
+                }
+            }
+            var pgMar = sect.Element(W + "pgMar");
+            HeaderDistance = Math.Abs(Twips(pgMar?.Attribute(W + "header"), 36));
+            FooterDistance = Math.Abs(Twips(pgMar?.Attribute(W + "footer"), 36));
+            return;
+        }
+        var at = _documentXml!.IndexOf("<w:sectPr", StringComparison.Ordinal);
         if (at < 0) return;
         var end = _documentXml.IndexOf("</w:sectPr>", at, StringComparison.Ordinal);
         var slice = end > at ? _documentXml[at..end] : "";
@@ -155,7 +220,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         float Distance(string name, float fallback)
         {
             var m = System.Text.RegularExpressions.Regex.Match(slice, "<w:pgMar [^>]*w:" + name + "=\"(\\d+)\"", NonBacktracking, RegexTimeout);
-            return m.Success ? float.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture) / 20f : fallback;
+            return m.Success && float.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var twips) ? twips / 20f : fallback;
         }
         HeaderDistance = Distance("header", 36);
         FooterDistance = Distance("footer", 36);
@@ -165,8 +230,8 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     {
         if (_partRelationships.TryGetValue(part, out var hit)) return hit;
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (ReadText("word/_rels/" + part + ".rels") is { } xml)
-            foreach (var rel in Guard.ParseXml(xml).Root!.Elements(Rel + "Relationship"))
+        if (ReadXml("word/_rels/" + part + ".rels") is { } root)
+            foreach (var rel in root.Elements(Rel + "Relationship"))
                 if ((string?)rel.Attribute("Id") is { } id && (string?)rel.Attribute("Target") is { } target) result[id] = target;
         return _partRelationships[part] = result;
     }
@@ -177,11 +242,11 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         var key = kind + "-" + (firstPage && _titlePage ? "first" : "default");
         if (_stories.TryGetValue(key, out var hit)) return hit;
         var blocks = new List<Block>();
-        if (_storyParts.TryGetValue(key, out var target) && ReadText("word/" + target) is { } xml)
+        if (_storyParts.TryGetValue(key, out var target) && ReadXml("word/" + target) is { } root)
         {
             var previous = _part;
             _part = target + "|";
-            try { foreach (var element in Guard.ParseXml(xml).Root!.Elements()) blocks.AddRange(ParseBlock(element)); }
+            try { foreach (var element in root.Elements()) blocks.AddRange(ParseBlock(element)); }
             finally { _part = previous; }
         }
         return _stories[key] = blocks;
@@ -197,17 +262,30 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         var numId = (string?)numPr?.Element(W + "numId")?.Attribute(W + "val");
         if (numId is null or "0") return;
         var level = (int?)numPr!.Element(W + "ilvl")?.Attribute(W + "val") ?? 0;
+        if (level is < 0 or > 8) level = Math.Clamp(level, 0, 8);
         if (_numbering == null)
         {
             _numbering = new Dictionary<string, Dictionary<int, (string, string, float?, float?)>>(StringComparer.Ordinal);
-            if (ReadText("word/numbering.xml") is { } xml)
+            if (ReadXml("word/numbering.xml") is { } root)
             {
-                var root = Guard.ParseXml(xml).Root!;
-                var abstracts = root.Elements(W + "abstractNum").ToDictionary(a => (string?)a.Attribute(W + "abstractNumId") ?? "", a => a.Elements(W + "lvl").ToDictionary(
-                    l => (int?)l.Attribute(W + "ilvl") ?? 0,
-                    l => ((string?)l.Element(W + "numFmt")?.Attribute(W + "val") ?? "decimal", (string?)l.Element(W + "lvlText")?.Attribute(W + "val") ?? "",
-                          l.Element(W + "pPr")?.Element(W + "ind")?.Attribute(W + "left") is { } left ? Twips(left) : (float?)null,
-                          l.Element(W + "pPr")?.Element(W + "ind")?.Attribute(W + "hanging") is { } hanging ? Twips(hanging) : (float?)null)));
+                var abstracts = new Dictionary<string, Dictionary<int, (string, string, float?, float?)>>(StringComparer.Ordinal);
+                foreach (var a in root.Elements(W + "abstractNum"))
+                {
+                    Guard.Check();
+                    var absId = (string?)a.Attribute(W + "abstractNumId") ?? "";
+                    var lvls = new Dictionary<int, (string, string, float?, float?)>();
+                    foreach (var l in a.Elements(W + "lvl"))
+                    {
+                        var ilvl = (int?)l.Attribute(W + "ilvl") ?? 0;
+                        if (ilvl is < 0 or > 8) continue;
+                        var lvlText = (string?)l.Element(W + "lvlText")?.Attribute(W + "val") ?? "";
+                        if (lvlText.Length > 128) lvlText = lvlText[..128];
+                        lvls[ilvl] = ((string?)l.Element(W + "numFmt")?.Attribute(W + "val") ?? "decimal", lvlText,
+                            l.Element(W + "pPr")?.Element(W + "ind")?.Attribute(W + "left") is { } left ? Twips(left) : (float?)null,
+                            l.Element(W + "pPr")?.Element(W + "ind")?.Attribute(W + "hanging") is { } hanging ? Twips(hanging) : (float?)null);
+                    }
+                    abstracts[absId] = lvls;
+                }
                 foreach (var num in root.Elements(W + "num"))
                     if ((string?)num.Attribute(W + "numId") is { } id && abstracts.TryGetValue((string?)num.Element(W + "abstractNumId")?.Attribute(W + "val") ?? "", out var levels)) _numbering[id] = levels;
             }
@@ -226,6 +304,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
                 var format = definition.TryGetValue(i, out var other) ? other.Format : "decimal";
                 var value = format switch { "lowerLetter" => ((char)('a' + (n - 1) % 26)).ToString(), "upperLetter" => ((char)('A' + (n - 1) % 26)).ToString(), _ => n.ToString(CultureInfo.InvariantCulture) };
                 text = text.Replace("%" + (i + 1), value);
+                if (text.Length > 128) { text = text[..128]; break; }
             }
             props.Bullet = text;
         }
@@ -237,17 +316,17 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
 
     private void LoadStyles()
     {
-        var xml = ReadText("word/styles.xml");
-        if (xml == null) return;
-        var root = Guard.ParseXml(xml).Root;
+        var root = ReadXml("word/styles.xml");
         if (root == null) return;
 
         var defaults = root.Element(W + "docDefaults");
         ApplyRun(_defaultRun, defaults?.Element(W + "rPrDefault")?.Element(W + "rPr"));
         ApplyPara(_defaultPara, defaults?.Element(W + "pPrDefault")?.Element(W + "pPr"));
 
+        var seen = 0;
         foreach (var style in root.Elements(W + "style"))
         {
+            if ((++seen & 255) == 0) Guard.Check();
             var id = (string?)style.Attribute(W + "styleId");
             if (id == null) continue;
             _styles[id] = new StyleDef((string?)style.Element(W + "basedOn")?.Attribute(W + "val"),
@@ -299,9 +378,12 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
                     var family = (string?)e.Attribute(W + "ascii") ?? (string?)e.Attribute(W + "hAnsi");
                     if (family == null && (string?)e.Attribute(W + "asciiTheme") is { } themed)
                         family = themed.StartsWith("major", StringComparison.Ordinal) ? Theme().Major : Theme().Minor;
-                    if (!string.IsNullOrEmpty(family)) props.Font = family;
+                    if (!string.IsNullOrEmpty(family)) props.Font = Guard.ClampFontName(family);
                     break;
-                case "sz": props.Size = Twips(e.Attribute(W + "val"), props.Size / 10f) * 10f; break; // half-points
+                case "sz":
+                    var size = Twips(e.Attribute(W + "val"), props.Size / 10f) * 10f; // half-points
+                    if (double.IsFinite(size)) props.Size = Math.Clamp(size, 1f, 1000f);
+                    break;
                 case "b": props.Bold = Toggle(e); break;
                 case "i": props.Italic = Toggle(e); break;
                 case "u": props.Underline = Toggle(e); break;
@@ -313,6 +395,56 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
             }
         }
     }
+
+    private CharStyleDelta ResolveCharStyle(string charStyle)
+    {
+        if (_charStyles.TryGetValue(charStyle, out var cached)) return cached;
+        var delta = new CharStyleDelta();
+        foreach (var def in Chain(charStyle))
+        {
+            if (def.RPr == null) continue;
+            foreach (var e in def.RPr.Elements())
+            {
+                switch (e.Name.LocalName)
+                {
+                    case "rFonts":
+                        var family = (string?)e.Attribute(W + "ascii") ?? (string?)e.Attribute(W + "hAnsi");
+                        if (family == null && (string?)e.Attribute(W + "asciiTheme") is { } themed)
+                            family = themed.StartsWith("major", StringComparison.Ordinal) ? Theme().Major : Theme().Minor;
+                        if (!string.IsNullOrEmpty(family)) delta.Font = Guard.ClampFontName(family);
+                        break;
+                    case "sz":
+                        if (e.Attribute(W + "val") is { } szAttr)
+                        {
+                            var size = Twips(szAttr, -1f) * 10f;
+                            if (size >= 0 && double.IsFinite(size)) delta.Size = Math.Clamp(size, 1f, 1000f);
+                        }
+                        break;
+                    case "b": delta.Bold = Toggle(e); break;
+                    case "i": delta.Italic = Toggle(e); break;
+                    case "u": delta.Underline = Toggle(e); break;
+                    case "color":
+                        var hex = (string?)e.Attribute(W + "val");
+                        delta.Color = hex is { Length: 6 } && uint.TryParse(hex, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var rgb)
+                            ? new SKColor(0xFF000000 | rgb) : SKColors.Black;
+                        break;
+                }
+            }
+        }
+        return _charStyles[charStyle] = delta;
+    }
+
+    private static void ApplyCharDelta(RunProps props, CharStyleDelta delta)
+    {
+        if (delta.Font != null) props.Font = delta.Font;
+        if (delta.Size is { } s) props.Size = s;
+        if (delta.Bold is { } b) props.Bold = b;
+        if (delta.Italic is { } it) props.Italic = it;
+        if (delta.Underline is { } u) props.Underline = u;
+        if (delta.Color is { } c) props.Color = c;
+    }
+
+    private static float ClampFinite(float v, float min, float max, float fallback) => double.IsFinite(v) ? Math.Clamp(v, min, max) : fallback;
 
     private static void ApplyPara(ParaProps props, XElement? pPr)
     {
@@ -331,33 +463,42 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
                     };
                     break;
                 case "ind":
-                    props.IndentLeft = Twips(e.Attribute(W + "left") ?? e.Attribute(W + "start"), props.IndentLeft);
-                    props.IndentRight = Twips(e.Attribute(W + "right") ?? e.Attribute(W + "end"), props.IndentRight);
-                    if (e.Attribute(W + "hanging") is { } hanging) props.FirstLine = -Twips(hanging);
-                    else if (e.Attribute(W + "firstLine") is { } first) props.FirstLine = Twips(first);
+                    props.IndentLeft = ClampFinite(Twips(e.Attribute(W + "left") ?? e.Attribute(W + "start"), props.IndentLeft), -1440f, 1440f, props.IndentLeft);
+                    props.IndentRight = ClampFinite(Twips(e.Attribute(W + "right") ?? e.Attribute(W + "end"), props.IndentRight), -1440f, 1440f, props.IndentRight);
+                    if (e.Attribute(W + "hanging") is { } hanging) props.FirstLine = ClampFinite(-Twips(hanging), -1440f, 1440f, props.FirstLine);
+                    else if (e.Attribute(W + "firstLine") is { } first) props.FirstLine = ClampFinite(Twips(first), -1440f, 1440f, props.FirstLine);
                     break;
                 case "spacing":
-                    props.SpaceBefore = Twips(e.Attribute(W + "before"), props.SpaceBefore);
-                    props.SpaceAfter = Twips(e.Attribute(W + "after"), props.SpaceAfter);
+                    props.SpaceBefore = ClampFinite(Twips(e.Attribute(W + "before"), props.SpaceBefore), 0f, 1440f, props.SpaceBefore);
+                    props.SpaceAfter = ClampFinite(Twips(e.Attribute(W + "after"), props.SpaceAfter), 0f, 1440f, props.SpaceAfter);
                     if (e.Attribute(W + "beforeAutospacing") is { } autoBefore) props.AutoBefore = IsOn(autoBefore);
                     if (e.Attribute(W + "afterAutospacing") is { } autoAfter) props.AutoAfter = IsOn(autoAfter);
-                    if (e.Attribute(W + "line") is { } line && float.TryParse(line.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
+                    if (e.Attribute(W + "line") is { } line && float.TryParse(line.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) && double.IsFinite(value) && value > 0)
                     {
-                        props.Line = value;
-                        props.LineRule = (string?)e.Attribute(W + "lineRule") ?? "auto";
+                        var rule = (string?)e.Attribute(W + "lineRule") ?? "auto";
+                        props.LineRule = rule;
+                        props.Line = rule == "auto" ? Math.Clamp(value, 60f, 4800f) : Math.Clamp(value, 20f, 28800f);
                     }
                     break;
                 case "pageBreakBefore": props.PageBreakBefore = Toggle(e); break;
                 case "tabs":
-                    // a derived list: the inherited one is shared with the style it came from
-                    var tabs = props.Tabs != null ? new List<(float Position, int Kind)>(props.Tabs) : [];
+                    if (e.Element(W + "tab") == null) break; // empty <w:tabs/>: do not copy the inherited list
+                    // bucketed by half-point position so overrides and clears stay O(1) instead of rescanning the list
+                    var byPos = new Dictionary<int, (float Position, int Kind)>();
+                    if (props.Tabs != null)
+                        foreach (var t in props.Tabs) byPos[(int)Math.Round(t.Position * 2f)] = t;
+                    var tabCount = 0;
                     foreach (var tab in e.Elements(W + "tab"))
                     {
-                        var position = Twips(tab.Attribute(W + "pos"));
+                        if ((++tabCount & 255) == 0) Guard.Check();
+                        var position = ClampFinite(Twips(tab.Attribute(W + "pos")), -1440f, 14400f, 0f);
+                        var key = (int)Math.Round(position * 2f);
                         var kind = (string?)tab.Attribute(W + "val");
-                        tabs.RemoveAll(t => Math.Abs(t.Position - position) < 0.5f);
-                        if (kind is not ("clear" or "bar")) tabs.Add((position, kind switch { "center" => 1, "right" or "end" or "decimal" => 2, _ => 0 }));
+                        byPos.Remove(key);
+                        if (kind is not ("clear" or "bar") && byPos.Count < 256)
+                            byPos[key] = (position, kind switch { "center" => 1, "right" or "end" or "decimal" => 2, _ => 0 });
                     }
+                    var tabs = new List<(float Position, int Kind)>(byPos.Values);
                     tabs.Sort((a, b) => a.Position.CompareTo(b.Position));
                     props.Tabs = tabs;
                     break;
@@ -373,11 +514,10 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     {
         if (_theme != null) return _theme.Value;
         string major = "Calibri Light", minor = "Calibri";
-        if (ReadText("word/theme/theme1.xml") is { } xml)
+        if (ReadXml("word/theme/theme1.xml") is { } root)
         {
-            var root = Guard.ParseXml(xml).Root;
-            major = (string?)root?.Descendants(A + "majorFont").FirstOrDefault()?.Element(A + "latin")?.Attribute("typeface") ?? major;
-            minor = (string?)root?.Descendants(A + "minorFont").FirstOrDefault()?.Element(A + "latin")?.Attribute("typeface") ?? minor;
+            major = Guard.ClampFontName((string?)root.Descendants(A + "majorFont").FirstOrDefault()?.Element(A + "latin")?.Attribute("typeface") ?? major);
+            minor = Guard.ClampFontName((string?)root.Descendants(A + "minorFont").FirstOrDefault()?.Element(A + "latin")?.Attribute("typeface") ?? minor);
         }
         return (_theme = (major, minor)).Value;
     }
@@ -387,7 +527,18 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     /// <summary>Lazily yields top-level blocks in document order; stop enumerating to stop parsing.</summary>
     public IEnumerable<Block> Blocks()
     {
-        using var reader = Guard.Depth(XmlReader.Create(new StringReader(_documentXml), new XmlReaderSettings { IgnoreWhitespace = false, DtdProcessing = DtdProcessing.Prohibit }));
+        if (_documentElement != null)
+        {
+            var body = _documentElement.Element(W + "body");
+            if (body == null) yield break;
+            foreach (var element in body.Elements())
+            {
+                Guard.Check();
+                foreach (var block in ParseBlock(element)) yield return block;
+            }
+            yield break;
+        }
+        using var reader = Guard.Depth(XmlReader.Create(new StringReader(_documentXml!), new XmlReaderSettings { IgnoreWhitespace = false, DtdProcessing = DtdProcessing.Prohibit }));
         if (!reader.ReadToFollowing("body", W.NamespaceName)) yield break;
         var depth = reader.Depth + 1;
         reader.Read();
@@ -395,6 +546,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         {
             if (reader.NodeType == XmlNodeType.Element && reader.Depth == depth)
             {
+                Guard.Check();
                 var element = (XElement)XNode.ReadFrom(reader); // advances past the element
                 foreach (var block in ParseBlock(element)) yield return block;
             }
@@ -452,6 +604,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
 
     private void ParseRun(XElement run, RunProps baseRun, List<Inline> output)
     {
+        Guard.ConsumeWork();
         var rPr = run.Element(W + "rPr");
         if (rPr?.Element(W + "vanish") is { } vanish && Toggle(vanish)) return;
         RunProps props;
@@ -460,7 +613,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         {
             props = baseRun.Clone();
             if ((string?)rPr.Element(W + "rStyle")?.Attribute(W + "val") is { } charStyle)
-                foreach (var def in Chain(charStyle)) ApplyRun(props, def.RPr);
+                ApplyCharDelta(props, ResolveCharStyle(charStyle));
             ApplyRun(props, rPr);
         }
 
@@ -468,7 +621,10 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         {
             switch (e.Name.LocalName)
             {
-                case "t": if (e.Value.Length > 0) output.Add(new TextInline { Props = props, Text = e.Value }); break;
+                case "t":
+                    var val = e.Value;
+                    if (val.Length > 0) { Guard.ConsumeTextChars(val.Length); output.Add(new TextInline { Props = props, Text = val }); }
+                    break;
                 case "tab": output.Add(new TabInline { Props = props }); break;
                 case "noBreakHyphen": output.Add(new TextInline { Props = props, Text = "-" }); break;
                 case "br" or "cr": output.Add(new BreakInline { Props = props, Page = (string?)e.Attribute(W + "type") == "page" }); break;
@@ -510,7 +666,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
             floating.Y = (float)((double?)v.Element(Wp + "posOffset") ?? 0) / 12700f;
             floating.AlignV = (string?)v.Element(Wp + "align");
         }
-        if (drawing.Descendants(W + "txbxContent").FirstOrDefault() is { } textBox)
+        if (drawing.Descendants(W + "txbxContent").FirstOrDefault() is { } textBox && _visitedTextBoxes.Add(textBox))
         {
             floating.Text = [];
             foreach (var child in textBox.Elements()) floating.Text.AddRange(ParseBlock(child));
@@ -533,8 +689,8 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
         if (_themeColors == null)
         {
             _themeColors = new Dictionary<string, SKColor>(StringComparer.Ordinal);
-            if (ReadText("word/theme/theme1.xml") is { } xml)
-                foreach (var entry in Guard.ParseXml(xml).Root!.Descendants(A + "clrScheme").FirstOrDefault()?.Elements() ?? [])
+            if (ReadXml("word/theme/theme1.xml") is { } root)
+                foreach (var entry in root.Descendants(A + "clrScheme").FirstOrDefault()?.Elements() ?? [])
                     if (((string?)entry.Element(A + "srgbClr")?.Attribute("val") ?? (string?)entry.Element(A + "sysClr")?.Attribute("lastClr")) is { Length: 6 } value &&
                         uint.TryParse(value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var themed)) _themeColors[entry.Name.LocalName] = new SKColor(0xFF000000 | themed);
         }
@@ -551,50 +707,63 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
     /// </summary>
     private void ParsePict(XElement pict, RunProps props, List<Inline> output)
     {
-        foreach (var shape in pict.Descendants().Where(x => x.Name.Namespace == V && x.Name.LocalName is "shape" or "rect" or "roundrect" or "oval"))
+        // visit each shape at most once (nested VML text boxes must not re-parse inner shapes exponentially)
+        var pending = new Stack<XElement>();
+        foreach (var child in pict.Elements().Reverse()) pending.Push(child);
+        while (pending.Count > 0)
         {
-            var style = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var declaration in ((string?)shape.Attribute("style") ?? "").Split(';'))
+            var node = pending.Pop();
+            if (node.Name == W + "txbxContent" || node.Name == W + "pict" || node.Name == W + "object") continue;
+            if (node.Name.Namespace == V && node.Name.LocalName is "shape" or "rect" or "roundrect" or "oval")
             {
-                var colon = declaration.IndexOf(':');
-                if (colon > 0) style[declaration[..colon].Trim()] = declaration[(colon + 1)..].Trim();
-            }
-            float Size(string name) => FormatDetector.Length(style.GetValueOrDefault(name)) ?? 0;
-            float width = Size("width"), height = Size("height");
-            if (width <= 0 || height <= 0) continue;
-            var image = (string?)shape.Element(V + "imagedata")?.Attribute(R + "id");
-            if (!string.Equals(style.GetValueOrDefault("position"), "absolute", StringComparison.OrdinalIgnoreCase))
-            {
-                if (image != null) output.Add(new ImageInline { Props = props, RelationshipId = _part + image, Width = width, Height = height });
+                if (!_visitedShapes.Add(node)) continue;
+                var shape = node;
+                var style = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var declaration in ((string?)shape.Attribute("style") ?? "").Split(';'))
+                {
+                    var colon = declaration.IndexOf(':');
+                    if (colon > 0) style[declaration[..colon].Trim()] = declaration[(colon + 1)..].Trim();
+                }
+                float Size(string name) => FormatDetector.Length(style.GetValueOrDefault(name)) ?? 0;
+                float width = Size("width"), height = Size("height");
+                if (width <= 0 || height <= 0) continue;
+                var image = (string?)shape.Element(V + "imagedata")?.Attribute(R + "id");
+                if (!string.Equals(style.GetValueOrDefault("position"), "absolute", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (image != null) output.Add(new ImageInline { Props = props, RelationshipId = _part + image, Width = width, Height = height });
+                    continue;
+                }
+                var floating = new FloatInline
+                {
+                    Props = props,
+                    Width = width,
+                    Height = height,
+                    RelationshipId = image != null ? _part + image : null,
+                    X = Size(style.ContainsKey("margin-left") ? "margin-left" : "left"),
+                    Y = Size(style.ContainsKey("margin-top") ? "margin-top" : "top"),
+                    RelativeH = style.GetValueOrDefault("mso-position-horizontal-relative") switch { "page" => "page", "margin" => "margin", _ => "column" },
+                    RelativeV = style.GetValueOrDefault("mso-position-vertical-relative") switch { "page" => "page", "margin" => "margin", _ => "paragraph" },
+                    AlignH = style.GetValueOrDefault("mso-position-horizontal") is "left" or "center" or "right" ? style["mso-position-horizontal"] : null,
+                    AlignV = style.GetValueOrDefault("mso-position-vertical") is "top" or "center" or "bottom" ? style["mso-position-vertical"] : null,
+                };
+                if ((string?)shape.Attribute("filled") is not ("f" or "false") && (string?)shape.Attribute("fillcolor") is { } fill)
+                    floating.Fill = FormatDetector.Color(fill.Split(' ')[0]);
+                if (shape.Descendants(W + "txbxContent").FirstOrDefault() is { } textBox && _visitedTextBoxes.Add(textBox))
+                {
+                    floating.Text = [];
+                    foreach (var child in textBox.Elements()) floating.Text.AddRange(ParseBlock(child));
+                }
+                if (floating.RelationshipId != null || floating.Text != null || floating.Fill != null) output.Add(floating);
                 continue;
             }
-            var floating = new FloatInline
-            {
-                Props = props,
-                Width = width,
-                Height = height,
-                RelationshipId = image != null ? _part + image : null,
-                X = Size(style.ContainsKey("margin-left") ? "margin-left" : "left"),
-                Y = Size(style.ContainsKey("margin-top") ? "margin-top" : "top"),
-                RelativeH = style.GetValueOrDefault("mso-position-horizontal-relative") switch { "page" => "page", "margin" => "margin", _ => "column" },
-                RelativeV = style.GetValueOrDefault("mso-position-vertical-relative") switch { "page" => "page", "margin" => "margin", _ => "paragraph" },
-                AlignH = style.GetValueOrDefault("mso-position-horizontal") is "left" or "center" or "right" ? style["mso-position-horizontal"] : null,
-                AlignV = style.GetValueOrDefault("mso-position-vertical") is "top" or "center" or "bottom" ? style["mso-position-vertical"] : null,
-            };
-            if ((string?)shape.Attribute("filled") is not ("f" or "false") && (string?)shape.Attribute("fillcolor") is { } fill)
-                floating.Fill = FormatDetector.Color(fill.Split(' ')[0]);
-            if (shape.Descendants(W + "txbxContent").FirstOrDefault() is { } textBox)
-            {
-                floating.Text = [];
-                foreach (var child in textBox.Elements()) floating.Text.AddRange(ParseBlock(child));
-            }
-            if (floating.RelationshipId != null || floating.Text != null || floating.Fill != null) output.Add(floating);
+            foreach (var child in node.Elements().Reverse()) pending.Push(child);
         }
     }
 
     private Table ParseTable(XElement tbl)
     {
         Guard.Deeper();
+        Guard.ConsumeWork();
         var table = new Table();
         var tblPr = tbl.Element(W + "tblPr");
         if ((string?)tblPr?.Element(W + "tblStyle")?.Attribute(W + "val") is { } styleId)
@@ -608,25 +777,41 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
             table.PadTop = Side("top", "top", 0); table.PadBottom = Side("bottom", "bottom", 0);
         }
         table.Align = (string?)tblPr?.Element(W + "jc")?.Attribute(W + "val") switch { "center" => Align.Center, "right" or "end" => Align.Right, _ => Align.Left };
-        table.Grid = tbl.Element(W + "tblGrid")?.Elements(W + "gridCol").Select(c => Twips(c.Attribute(W + "w"))).ToArray() ?? [];
+        table.Grid = tbl.Element(W + "tblGrid")?.Elements(W + "gridCol").Take(Cell.MaxSpan).Select(c => Twips(c.Attribute(W + "w"))).ToArray() ?? [];
 
+        var maxCells = 0;
+        var maxSpanSum = 0;
         foreach (var tr in tbl.Elements(W + "tr"))
         {
+            Guard.ConsumeWork();
             var row = new Row { MinHeight = Twips(tr.Element(W + "trPr")?.Element(W + "trHeight")?.Attribute(W + "val")) };
+            var spanSum = 0;
             foreach (var tc in tr.Elements(W + "tc"))
             {
+                Guard.ConsumeWork();
                 var tcPr = tc.Element(W + "tcPr");
                 var cell = new Cell { Span = Math.Clamp((int?)tcPr?.Element(W + "gridSpan")?.Attribute(W + "val") ?? 1, 1, Cell.MaxSpan) };
+                spanSum = Math.Min(Cell.MaxSpan, spanSum + cell.Span);
                 ApplyBorders(ref cell.Borders, tcPr?.Element(W + "tcBorders"));
                 if ((string?)tcPr?.Element(W + "shd")?.Attribute(W + "fill") is { Length: 6 } cellFill && uint.TryParse(cellFill, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out var cellRgb))
                     cell.Fill = new SKColor(0xFF000000 | cellRgb);
                 foreach (var child in tc.Elements()) cell.Blocks.AddRange(ParseBlock(child));
                 row.Cells.Add(cell);
             }
-            if (row.Cells.Count > 0) table.Rows.Add(row);
+            if (row.Cells.Count > 0)
+            {
+                if (row.Cells.Count > maxCells) maxCells = row.Cells.Count;
+                if (spanSum > maxSpanSum) maxSpanSum = spanSum;
+                table.Rows.Add(row);
+            }
         }
         if (table.Grid.Length == 0 && table.Rows.Count > 0)
-            table.Grid = Enumerable.Repeat(0f, Math.Min(table.Rows.Max(r => r.Cells.Sum(c => c.Span)), Cell.MaxSpan)).ToArray(); // widths decided at layout
+        {
+            var cols = Math.Min(maxSpanSum, Math.Min(Cell.MaxSpan, Math.Max(maxCells * 2, 16)));
+            if (maxCells == 1) cols = 1;
+            table.Grid = new float[cols]; // widths decided at layout
+        }
+        Guard.ConsumeWork(table.Grid.Length);
         return table;
     }
 
@@ -652,20 +837,35 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
 
     public SKImage? LoadImage(string relationshipId)
     {
+        string partName;
         var bar = relationshipId.IndexOf('|');
         if (bar > 0)
         {
             // "<part>|<id>": a picture referenced from a header or footer part
             if (!Relationships(relationshipId[..bar]).TryGetValue(relationshipId[(bar + 1)..], out var partTarget)) return null;
-            var name = partTarget.StartsWith('/') ? partTarget.TrimStart('/') : "word/" + partTarget;
-            if (_flatBinary != null) return _flatBinary.TryGetValue(name, out var flat) ? Guard.Image(flat) : null;
-            var partEntry = _zip!.GetEntry(name);
-            return partEntry == null ? null : Guard.Image(Guard.ReadAll(partEntry));
+            partName = NormalizePart(partTarget);
         }
-        if (!Relationships("document.xml").TryGetValue(relationshipId, out var path)) return null;
-        var partName = path.StartsWith('/') ? path.TrimStart('/') : "word/" + path;
-        if (_flatBinary != null) return _flatBinary.TryGetValue(partName, out var bytes) ? Guard.Image(bytes) : null;
-        var entry = _zip!.GetEntry(partName);
-        return entry == null ? null : Guard.Image(Guard.ReadAll(entry));
+        else
+        {
+            if (!Relationships("document.xml").TryGetValue(relationshipId, out var path)) return null;
+            partName = NormalizePart(path);
+        }
+        if (_imagesByPart.TryGetValue(partName, out var cached)) return cached;
+        SKImage? image = null;
+        if (_flatBinary != null) image = _flatBinary.TryGetValue(partName, out var flat) ? Guard.Image(flat) : null;
+        else if (_zip!.GetEntry(partName) is { } entry) image = Guard.Image(Guard.ReadAll(entry));
+        return _imagesByPart[partName] = image;
+    }
+
+    private static string NormalizePart(string target)
+    {
+        var raw = target.StartsWith('/') ? target.TrimStart('/') : "word/" + target;
+        var parts = new List<string>();
+        foreach (var piece in raw.Replace('\\', '/').Split('/'))
+        {
+            if (piece == "..") { if (parts.Count > 0) parts.RemoveAt(parts.Count - 1); }
+            else if (piece != "." && piece.Length > 0) parts.Add(piece);
+        }
+        return string.Join('/', parts);
     }
 }

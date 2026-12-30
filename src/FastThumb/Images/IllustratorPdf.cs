@@ -31,24 +31,32 @@ internal static class IllustratorPdf
     {
         var d = pdf.AsSpan();
         var at = d.IndexOf("xmpGImg:image"u8);
-        while (at >= 0)
+        var attempts = 0;
+        while (at >= 0 && ++attempts <= 64)
         {
+            Guard.Check();
             var rest = d[(at + "xmpGImg:image"u8.Length)..];
             ReadOnlySpan<byte> text = default;
+            var advance = "xmpGImg:image"u8.Length;
             if (at > 0 && d[at - 1] == '/') { /* closing tag </xmpGImg:image> */ }
             else if (rest.Length > 0 && rest[0] == '>')
             {
-                var end = rest.IndexOf("</xmpGImg:image"u8);
-                if (end > 0) text = rest[1..end];
+                var window = rest.Length > MaxThumbnailText + 32 ? rest[..(MaxThumbnailText + 32)] : rest;
+                var end = window.IndexOf("</xmpGImg:image"u8);
+                if (end > 0) { text = window[1..end]; advance += end + "</xmpGImg:image"u8.Length; }
+                else break;
             }
             else if (rest.Length > 1 && rest[0] == '=' && rest[1] is (byte)'"' or (byte)'\'')
             {
-                var end = rest[2..].IndexOf(rest[1]);
-                if (end > 0) text = rest.Slice(2, end);
+                var window = rest.Length > MaxThumbnailText + 4 ? rest[..(MaxThumbnailText + 4)] : rest;
+                var end = window[2..].IndexOf(rest[1]);
+                if (end > 0) { text = window.Slice(2, end); advance += 2 + end + 1; }
+                else break;
             }
             if (text.Length is > 0 and <= MaxThumbnailText && Base64(text) is { } jpeg) return jpeg;
-            var next = rest.IndexOf("xmpGImg:image"u8);
-            at = next < 0 ? -1 : at + "xmpGImg:image"u8.Length + next;
+            if (at + advance >= d.Length) break;
+            var next = d[(at + advance)..].IndexOf("xmpGImg:image"u8);
+            at = next < 0 ? -1 : at + advance + next;
         }
         return null;
     }

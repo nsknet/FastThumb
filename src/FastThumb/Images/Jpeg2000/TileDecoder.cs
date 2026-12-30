@@ -15,7 +15,14 @@ internal sealed class TileDecoder
     /// <summary>Packets one tile may declare.</summary>
     private const long MaxPackets = 1L << 24;
 
-    public sealed class Budget { public int Blocks; }
+    /// <summary>Total precincts across a tile (checked before allocating precinct arrays or position lists).</summary>
+    private const long MaxTilePrecincts = 1L << 18;
+
+    /// <summary>Total live precincts and codeword segments across an image.</summary>
+    private const int MaxLivePrecincts = 1 << 18;
+    private const int MaxSegments = 1 << 22;
+
+    public sealed class Budget { public int Blocks; public int Precincts; public int Segments; }
 
     private sealed class Band
     {
@@ -98,6 +105,7 @@ internal sealed class TileDecoder
         _y1 = (int)Math.Min(stream.TileY0 + (long)(q + 1) * stream.TileHeight, stream.Height);
         _components = new TileComponent[stream.Components.Length];
         long packets = 0;
+        long totalPrecincts = 0;
         for (var c = 0; c < _components.Length; c++)
         {
             var component = stream.Components[c];
@@ -114,14 +122,13 @@ internal sealed class TileDecoder
             };
             for (var r = 0; r <= style.Levels; r++)
             {
-                var res = tc.Resolutions[r] = Resolve(tc, r);
-                packets += (long)res.Across * res.Down * parameters.Layers;
+                var res = tc.Resolutions[r] = Resolve(tc, r, ref totalPrecincts, ref packets, parameters.Layers);
             }
         }
         if (packets > MaxPackets) throw new ResourceLimitExceededException($"A JPEG 2000 tile declares {packets:N0} packets.");
     }
 
-    private static Resolution Resolve(TileComponent tc, int r)
+    private static Resolution Resolve(TileComponent tc, int r, ref long totalPrecincts, ref long packets, int layers)
     {
         var style = tc.Style;
         var n = style.Levels - r;
@@ -140,7 +147,10 @@ internal sealed class TileDecoder
             res.Down = Geometry.CeilShift(res.Y1, res.PrecinctHeight) - (res.Y0 >> res.PrecinctHeight);
         }
         var precincts = (long)res.Across * res.Down;
-        if (precincts > 1 << 26) throw new ResourceLimitExceededException("A JPEG 2000 resolution declares too many precincts.");
+        totalPrecincts += precincts;
+        packets += precincts * layers;
+        if (totalPrecincts > MaxTilePrecincts || packets > MaxPackets)
+            throw new ResourceLimitExceededException("A JPEG 2000 tile declares too many precincts or packets.");
         res.Precincts = new Precinct?[precincts];
         var level = r == 0 ? style.Levels : style.Levels - r + 1;
         int blockWidth = Math.Min(style.BlockWidth, r == 0 ? res.PrecinctWidth : res.PrecinctWidth - 1);
@@ -173,8 +183,10 @@ internal sealed class TileDecoder
         ReadPackets();
         var tier1 = new Tier1();
         var result = new (float[], int, int, int, int)[_components.Length];
+        var decodedBlocks = 0;
         for (var c = 0; c < _components.Length; c++)
         {
+            Guard.Check();
             var tc = _components[c];
             for (var r = 0; r <= tc.Keep; r++)
             {
@@ -183,8 +195,13 @@ internal sealed class TileDecoder
                 foreach (var precinct in res.Precincts)
                     if (precinct != null)
                         foreach (var part in precinct.Bands)
-                            foreach (var block in part.Blocks) DecodeBlock(tier1, c, part.Band, block);
+                            foreach (var block in part.Blocks)
+                            {
+                                if ((++decodedBlocks & 31) == 0) Guard.Check();
+                                DecodeBlock(tier1, c, part.Band, block);
+                            }
             }
+            Guard.Check();
             var keep = tc.Resolutions[tc.Keep];
             result[c] = (Wavelet.Reconstruct(tc.Resolutions.Take(tc.Keep + 1).Select(r => (r.X0, r.Y0, r.X1, r.Y1, r.Bands.Select(b => (b.X0, b.Y0, b.X1, b.Y1, b.Coefficients!)).ToArray())).ToArray(), tc.Style.Reversible),
                 keep.X0, keep.Y0, keep.X1 - keep.X0, keep.Y1 - keep.Y0);
@@ -242,12 +259,13 @@ internal sealed class TileDecoder
         var body = new PacketReader(_data, _start, _end);
         var header = _headers == null ? body : new PacketReader(_headers, 0, _headers.Length);
         var pending = new List<(Segment Segment, int Length)>();
+        var packetCount = 0;
         try
         {
             foreach (var (layer, r, c, k) in Order())
             {
                 if (header.AtEnd) break;
-                if ((k & 255) == 0) Guard.Check();
+                if ((++packetCount & 63) == 0) Guard.Check();
                 ReadPacket(header, body, pending, layer, r, c, k);
             }
         }
@@ -274,6 +292,7 @@ internal sealed class TileDecoder
         foreach (var part in precinct.Bands)
             for (var i = 0; i < part.Blocks.Length; i++)
             {
+                if ((i & 255) == 0) Guard.Check();
                 var block = part.Blocks[i];
                 var included = block.Included ? reader.Bit() == 1 : part.Inclusion!.Decode(reader.Bit, i, layer + 1);
                 if (!included) continue;
@@ -326,8 +345,10 @@ internal sealed class TileDecoder
     }
 
     /// <summary>A codeword segment ends after every pass (TERMALL), or around the raw passes of bypass mode, or never.</summary>
-    private static Segment NewSegment(Block block, int style)
+    private Segment NewSegment(Block block, int style)
     {
+        if (++_budget.Segments > MaxSegments)
+            throw new ResourceLimitExceededException("The JPEG 2000 image declares too many codeword segments.");
         var segments = block.Segments!;
         var max = (style & Tier1.StyleTerminateAll) != 0 ? 1
             : (style & Tier1.StyleBypass) != 0 ? segments.Count == 0 ? 10 : segments[^1].MaxPasses is 1 or 10 ? 2 : 1
@@ -339,6 +360,8 @@ internal sealed class TileDecoder
 
     private Precinct CreatePrecinct(TileComponent tc, Resolution res, int r, int k)
     {
+        if (++_budget.Precincts > MaxLivePrecincts)
+            throw new ResourceLimitExceededException("The JPEG 2000 image creates too many precincts.");
         int px = (res.X0 >> res.PrecinctWidth) + k % res.Across, py = (res.Y0 >> res.PrecinctHeight) + k / res.Across;
         var precinct = new Precinct { Bands = new BandPrecinct[res.Bands.Length] };
         for (var b = 0; b < res.Bands.Length; b++)
@@ -381,11 +404,14 @@ internal sealed class TileDecoder
         var resolutions = _components.Max(tc => tc.Resolutions.Length);
         var next = _components.Select(tc => tc.Resolutions.Select(r => new int[r.Precincts.Length]).ToArray()).ToArray();
         var changes = _parameters.Changes.Append((0, 0, _parameters.Layers, resolutions, _components.Length, _parameters.Progression));
+        var steps = 0;
         foreach (var (rs, cs, le, re, ce, progression) in changes)
         {
+            Guard.Check();
             var range = (Rs: rs, Re: Math.Min(re, resolutions), Cs: cs, Ce: Math.Min(ce, _components.Length), Le: Math.Min(le, _parameters.Layers));
             foreach (var (l, r, c, k) in Progression(progression, range))
             {
+                if ((++steps & 1023) == 0) Guard.Check();
                 if (next[c][r][k] != l) continue;   // sent already, or a layer before it is still to come
                 next[c][r][k] = l + 1;
                 yield return (l, r, c, k);
@@ -396,27 +422,43 @@ internal sealed class TileDecoder
     /// <summary>The packets one progression order visits within a range (the caller keeps the layers of a precinct in turn).</summary>
     private IEnumerable<(int Layer, int Resolution, int Component, int Precinct)> Progression(int progression, (int Rs, int Re, int Cs, int Ce, int Le) range)
     {
-        bool Has(int c, int r) => r < _components[c].Resolutions.Length;
+        bool Has(int c, int r) => r < _components[c].Resolutions.Length && _components[c].Resolutions[r].Precincts.Length > 0;
+        var any = false;
+        for (var c = range.Cs; c < range.Ce && !any; c++)
+            for (var r = range.Rs; r < range.Re; r++)
+                if (Has(c, r)) { any = true; break; }
+        if (!any) yield break;
+
+        var iter = 0;
         switch (progression)
         {
             case 0:                                                          // layer, resolution, component, position
                 for (var l = 0; l < range.Le; l++)
                     for (var r = range.Rs; r < range.Re; r++)
                         for (var c = range.Cs; c < range.Ce; c++)
+                        {
+                            if ((++iter & 1023) == 0) Guard.Check();
                             if (Has(c, r))
                                 for (var k = 0; k < _components[c].Resolutions[r].Precincts.Length; k++) yield return (l, r, c, k);
+                        }
                 break;
             case 1:                                                          // resolution, layer, component, position
                 for (var r = range.Rs; r < range.Re; r++)
                     for (var l = 0; l < range.Le; l++)
                         for (var c = range.Cs; c < range.Ce; c++)
+                        {
+                            if ((++iter & 1023) == 0) Guard.Check();
                             if (Has(c, r))
                                 for (var k = 0; k < _components[c].Resolutions[r].Precincts.Length; k++) yield return (l, r, c, k);
+                        }
                 break;
             default:
                 foreach (var (r, c, k, _, _) in Positions(progression))
+                {
+                    if ((++iter & 1023) == 0) Guard.Check();
                     if (r >= range.Rs && r < range.Re && c >= range.Cs && c < range.Ce)
                         for (var l = 0; l < range.Le; l++) yield return (l, r, c, k);
+                }
                 break;
         }
     }
@@ -438,6 +480,7 @@ internal sealed class TileDecoder
                 var n = tc.Style.Levels - r;
                 for (var k = 0; k < res.Precincts.Length; k++)
                 {
+                    if ((k & 1023) == 0) Guard.Check();
                     long px = (res.X0 >> res.PrecinctWidth) + k % res.Across, py = (res.Y0 >> res.PrecinctHeight) + k / res.Across;
                     precincts.Add((r, c, k, Math.Max(_x0, (long)component.Dx * (px << (res.PrecinctWidth + n))),
                         Math.Max(_y0, (long)component.Dy * (py << (res.PrecinctHeight + n)))));

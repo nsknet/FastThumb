@@ -29,22 +29,28 @@ internal static class PptReader
         public readonly List<string> Fonts = [];
         public readonly List<int> Blips = [];        // offsets into the Pictures stream, in BLIP-store order
         public readonly Dictionary<int, byte[]?> PictureBytes = [];   // by offset in Pictures: shapes that share a picture share the array
+        public readonly Dictionary<TextItem, List<Block>> BuiltTexts = new(ReferenceEqualityComparer.Instance);
         public readonly Dictionary<int, (ParaProps Para, RunProps Run, bool Bullet)> MasterStyles = [];  // by text type
+        public long PictureTotalBytes;
         public SKColor[] Scheme = [SKColors.White, SKColors.Black, SKColors.Gray, SKColors.Black, new(0xFF, 0xBB, 0xE0, 0xE3), new(0xFF, 0x33, 0x33, 0x99), new(0xFF, 0x00, 0x99, 0x99), new(0xFF, 0x99, 0xCC, 0x00)];
 
-        public Record At(int offset)
+        public Record At(int offset, int limit = int.MaxValue)
         {
+            var maxEnd = Math.Min(D.Length, limit);
+            if (offset < 0 || offset + 8 > maxEnd) return new Record(0, 0, 0, Math.Min(Math.Max(offset, 0), maxEnd), 0);
             var first = BinaryPrimitives.ReadUInt16LittleEndian(D.AsSpan(offset));
             return new Record(first & 0xF, first >> 4, BinaryPrimitives.ReadUInt16LittleEndian(D.AsSpan(offset + 2)), offset + 8,
-                (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(D.AsSpan(offset + 4)), (uint)Math.Max(0, D.Length - offset - 8)));
+                (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(D.AsSpan(offset + 4)), (uint)Math.Max(0, maxEnd - offset - 8)));
         }
 
         public IEnumerable<Record> Children(Record parent)
         {
             for (var at = parent.Start; at + 8 <= parent.End;)
             {
-                var record = At(at);
+                Guard.ConsumeWork();
+                var record = At(at, parent.End);
                 yield return record;
+                if (record.End <= at) break;
                 at = record.End;
             }
         }
@@ -76,17 +82,25 @@ internal static class PptReader
         var visited = new HashSet<int>();                     // edits and directories: a chain that loops or shares one is read once
         for (int edit = BinaryPrimitives.ReadInt32LittleEndian(current.AsSpan(16)), guard = 0; edit > 0 && edit + 28 <= document.Length && guard < 1000 && visited.Add(edit); guard++)
         {
+            Guard.Check();
             var atom = reader.At(edit);
             if (atom.Type != 4085) break;
             if (documentRef < 0) documentRef = reader.I32(atom.Start + 16);
-            var directory = reader.At(reader.I32(atom.Start + 12));
+            var dirOffset = reader.I32(atom.Start + 12);
+            if (dirOffset < 0 || dirOffset + 8 > document.Length) break;
+            var directory = reader.At(dirOffset);
             if (!visited.Add(~directory.Start)) { edit = reader.I32(atom.Start + 8); continue; }
             for (var at = directory.Start; at + 4 <= directory.End;)
             {
+                Guard.ConsumeWork();
                 var entry = (uint)reader.I32(at);
                 at += 4;
                 int id = (int)(entry & 0xFFFFF), count = (int)(entry >> 20);
-                for (var i = 0; i < count && at + 4 <= directory.End; i++, at += 4) persist.TryAdd(id + i, reader.I32(at));
+                for (var i = 0; i < count && at + 4 <= directory.End; i++, at += 4)
+                {
+                    if ((i & 255) == 0) Guard.Check();
+                    persist.TryAdd(id + i, reader.I32(at));
+                }
             }
             edit = reader.I32(atom.Start + 8);
         }
@@ -112,9 +126,11 @@ internal static class PptReader
                     foreach (var blip in reader.Descendants(record, 0xF007)) reader.Blips.Add(reader.I32(blip.Start + 28));
                     break;
                 case 4080 when record.Instance == 1: // masters: the first main master supplies default text styles and colours
+                    var seenMasters = new HashSet<int>();
                     foreach (var child in reader.Children(record))
                     {
-                        if (child.Type != 1011 || !persist.TryGetValue(reader.I32(child.Start), out var masterOffset) || reader.MasterStyles.Count > 1) continue;
+                        Guard.Check();
+                        if (child.Type != 1011 || !persist.TryGetValue(reader.I32(child.Start), out var masterOffset) || reader.MasterStyles.Count > 1 || !seenMasters.Add(masterOffset)) continue;
                         var master = reader.At(masterOffset);
                         if (reader.Children(master).FirstOrDefault(r => r.Type == 2032) is { Length: >= 32 } masterScheme)
                             reader.Scheme = Enumerable.Range(0, 8).Select(i => new SKColor(document[masterScheme.Start + i * 4], document[masterScheme.Start + i * 4 + 1], document[masterScheme.Start + i * 4 + 2])).ToArray();
@@ -133,8 +149,10 @@ internal static class PptReader
         }
 
         var built = new HashSet<int>();
+        var seenDrawings = new HashSet<int>();
         foreach (var (offset, texts) in slides)
         {
+            Guard.Check();
             if (offset >= 0 && !built.Add(offset)) continue;   // one slide record listed again: drawn once
             var slide = new SlideData();
             deck.Slides.Add(slide);
@@ -143,11 +161,14 @@ internal static class PptReader
             if (reader.Children(record).FirstOrDefault(r => r.Type == 2032) is { Length: >= 32 } scheme)
                 reader.Scheme = Enumerable.Range(0, 8).Select(i => new SKColor(document[scheme.Start + i * 4], document[scheme.Start + i * 4 + 1], document[scheme.Start + i * 4 + 2])).ToArray();
             foreach (var drawing in reader.Descendants(record, 0xF002))
+            {
+                if (!seenDrawings.Add(drawing.Start)) continue;
                 foreach (var child in reader.Children(drawing))
                 {
                     if (child.Type == 0xF003) WalkGroup(reader, deck, slide, child, new Transform(0.125f, 0.125f, 0, 0), texts);
                     else if (child.Type == 0xF004) AddShape(reader, deck, slide, child, texts, default); // the background shape
                 }
+            }
         }
         return deck;
     }
@@ -199,9 +220,18 @@ internal static class PptReader
         switch (record.Type)
         {
             case 3999: texts.Add(new TextItem { Type = reader.I32(record.Start) }); break;
-            case 4000 when texts.Count > 0: texts[^1].Text = Encoding.Unicode.GetString(reader.D, record.Start, record.Length); break;
-            case 4008 when texts.Count > 0: texts[^1].Text = Encoding.Latin1.GetString(reader.D, record.Start, record.Length); break;
-            case 4001 when texts.Count > 0: texts[^1].Styles = reader.D.AsSpan(record.Start, record.Length).ToArray(); break;
+            case 4000 when texts.Count > 0:
+                Guard.ConsumeTextChars(record.Length / 2);
+                texts[^1].Text = Encoding.Unicode.GetString(reader.D, record.Start, record.Length & ~1);
+                break;
+            case 4008 when texts.Count > 0:
+                Guard.ConsumeTextChars(record.Length);
+                texts[^1].Text = Encoding.Latin1.GetString(reader.D, record.Start, record.Length);
+                break;
+            case 4001 when texts.Count > 0:
+                Guard.ConsumeDecompressed(record.Length);
+                texts[^1].Styles = reader.D.AsSpan(record.Start, record.Length).ToArray();
+                break;
         }
     }
 
@@ -354,7 +384,12 @@ internal static class PptReader
         if (properties.TryGetValue(135, out var textAnchor)) shape.Anchor = textAnchor switch { 1 or 4 => TextAnchor.Middle, 2 or 5 => TextAnchor.Bottom, _ => TextAnchor.Top };
         else if (text?.Type is 0 or 6) shape.Anchor = TextAnchor.Middle;
 
-        if (text != null && text.Text.Trim('\r', ' ').Length > 0) shape.Text = BuildText(reader, text);
+        if (text != null && text.Text.Trim('\r', ' ').Length > 0)
+        {
+            if (!reader.BuiltTexts.TryGetValue(text, out var blocks))
+                reader.BuiltTexts[text] = blocks = BuildText(reader, text);
+            shape.Text = blocks;
+        }
         if (shape.Fill != null || shape.Stroke != null || shape.Image != null || shape.Text.Count > 0) slide.Shapes.Add(shape);
     }
 
@@ -373,7 +408,15 @@ internal static class PptReader
         if (pictures == null || index < 1 || index > reader.Blips.Count) return null;
         var at = reader.Blips[index - 1];
         if (reader.PictureBytes.TryGetValue(at, out var hit)) return hit;
-        return reader.PictureBytes[at] = ReadPicture(pictures, at);
+        var bytes = ReadPicture(pictures, at);
+        if (bytes != null)
+        {
+            // Cap total copied picture bytes so overlapping BLIP records cannot inflate a 2 MB Pictures stream to 10+ GB.
+            if (reader.PictureTotalBytes + bytes.Length > Math.Max((long)pictures.Length * 2, 16L << 20))
+                return reader.PictureBytes[at] = null;
+            reader.PictureTotalBytes += bytes.Length;
+        }
+        return reader.PictureBytes[at] = bytes;
     }
 
     private static byte[]? ReadPicture(byte[] pictures, int at)

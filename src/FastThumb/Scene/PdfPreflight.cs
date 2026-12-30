@@ -63,21 +63,18 @@ internal static class PdfPreflight
     public static void Check(byte[] pdf, int maxPages)
     {
         if (maxPages <= 0) return;
-        // The file as PDFium is believed to read it. When its cross-reference table cannot be used, the objects are
-        // collected from the file itself, and a damaged or crafted file can then be read in more than one way (see
-        // Document.Rebuild). Which way PDFium takes is not certain, so the pages are measured in each: one page that
-        // is too much refuses the file, and the file is unreadable only when it is so in every reading.
+        // Fail-closed: every triggered reading must succeed (a decoy reading must never rescue a failed primary reading).
         var first = new Reading();
         var failure = Attempt(pdf, maxPages, first);
-        var read = failure == null;
         if (first.ScanDiffers)
         {
             var second = new Reading { ByBytes = true };
-            read |= Attempt(pdf, maxPages, second) == null;
-            if (second.Conflicts) read |= Attempt(pdf, maxPages, new Reading { ByBytes = true, DirectWins = true }) == null;
+            var f2 = Attempt(pdf, maxPages, second);
+            failure ??= f2;
+            if (second.Conflicts) failure ??= Attempt(pdf, maxPages, new Reading { ByBytes = true, DirectWins = true });
         }
-        if (first.Conflicts) read |= Attempt(pdf, maxPages, new Reading { DirectWins = true }) == null;
-        if (!read) throw failure!;
+        if (first.Conflicts) failure ??= Attempt(pdf, maxPages, new Reading { DirectWins = true });
+        if (failure != null) throw failure;
     }
 
     /// <summary>One way of reading a file whose table is rebuilt, and what was found out about the others while doing so.</summary>
@@ -162,17 +159,19 @@ internal static class PdfPreflight
         return negative ? -value : value;
     }
 
-    /// <summary>A name as text, one character per byte, with its #xx escapes decoded.</summary>
+    /// <summary>A name as text, one character per byte, with its #xx escapes decoded; rejects invalid # escapes or >254-byte names.</summary>
     private static string NameText(byte[] data, int start, int end)
     {
         var length = end - start;
+        if (length > 254) throw Unreadable();
         Span<char> text = length <= 128 ? stackalloc char[length] : new char[length];
         var n = 0;
         for (var i = start; i < end; i++)
         {
             var b = data[i];
-            if (b == '#' && i + 2 < end + 0 && Hex(data[i + 1]) >= 0 && Hex(data[i + 2]) >= 0)
+            if (b == '#')
             {
+                if (i + 2 >= end || Hex(data[i + 1]) < 0 || Hex(data[i + 2]) < 0) throw Unreadable();
                 b = (byte)(Hex(data[i + 1]) << 4 | Hex(data[i + 2]));
                 i += 2;
             }
@@ -182,7 +181,7 @@ internal static class PdfPreflight
     }
 
     /// <summary>Skips a literal string that starts at <paramref name="position"/>; returns how many bytes it holds.</summary>
-    private static int SkipLiteral(byte[] data, ref int position, int end, List<byte>? into = null)
+    private static int SkipLiteral(byte[] data, ref int position, int end, List<byte>? into = null, int maxInto = int.MaxValue)
     {
         var count = 0;
         var depth = 1;
@@ -217,14 +216,14 @@ internal static class PdfPreflight
                 }
             }
             count++;
-            into?.Add(b);
+            if (into != null && into.Count < maxInto) into.Add(b);
         }
         position = i;
         return count;
     }
 
     /// <summary>Skips a hexadecimal string that starts at <paramref name="position"/>; returns how many bytes it holds.</summary>
-    private static int SkipHex(byte[] data, ref int position, int end, List<byte>? into = null)
+    private static int SkipHex(byte[] data, ref int position, int end, List<byte>? into = null, int maxInto = int.MaxValue)
     {
         var digits = 0;
         var high = 0;
@@ -236,9 +235,9 @@ internal static class PdfPreflight
             var value = Hex(b);
             if (value < 0) continue;
             if ((digits++ & 1) == 0) high = value;
-            else into?.Add((byte)(high << 4 | value));
+            else if (into != null && into.Count < maxInto) into.Add((byte)(high << 4 | value));
         }
-        if ((digits & 1) != 0) into?.Add((byte)(high << 4));
+        if ((digits & 1) != 0 && into != null && into.Count < maxInto) into.Add((byte)(high << 4));
         position = i;
         return (digits + 1) / 2;
     }
@@ -295,6 +294,41 @@ internal static class PdfPreflight
             return true;
         }
 
+        /// <summary>True when the token at the current position is a numeric word with a sign or decimal point.</summary>
+        public bool IsSignedOrDottedNumeric()
+        {
+            var i = Position;
+            if (i >= end) return false;
+            var hasSpecial = false;
+            var hasDigit = false;
+            for (; i < end && Class[data[i]] == Regular; i++)
+            {
+                if (IsDigit(data[i])) hasDigit = true;
+                else if (data[i] is (byte)'+' or (byte)'-' or (byte)'.') hasSpecial = true;
+                else return false;
+            }
+            return hasDigit && hasSpecial;
+        }
+
+        private void SkipDeepContainer(bool isArray)
+        {
+            var depth = 1;
+            var steps = 0;
+            while (Position < end && depth > 0)
+            {
+                if ((++steps & 4095) == 0) Guard.Check();
+                var b = data[Position];
+                if (b == '%') { while (Position < end && data[Position] is not (10 or 13)) Position++; continue; }
+                if (b == '(') { SkipLiteral(data, ref Position, end); continue; }
+                if (b == '<' && Position + 1 < end && data[Position + 1] == '<') { Position += 2; if (!isArray) depth++; continue; }
+                if (b == '<') { SkipHex(data, ref Position, end); continue; }
+                if (b == '>' && Position + 1 < end && data[Position + 1] == '>') { Position += 2; if (!isArray) depth--; continue; }
+                if (b == '[') { Position++; if (isArray) depth++; continue; }
+                if (b == ']') { Position++; if (isArray) depth--; continue; }
+                Position++;
+            }
+        }
+
         public bool Keyword(ReadOnlySpan<byte> word)
         {
             if (!data.AsSpan(Position, end - Position).StartsWith(word)) return false;
@@ -326,6 +360,7 @@ internal static class PdfPreflight
                 object? value;
                 var b = data[Position];
                 var next = Position + 1 < end ? data[Position + 1] : (byte)0;
+                var isJunk = false;
                 switch (b)
                 {
                     case (byte)'<' when next == '<':
@@ -334,7 +369,13 @@ internal static class PdfPreflight
                         stack ??= [];
                         // where a dictionary expects a key, PDFium passes over whatever is not a name
                         if (stack.Count > 0 && stack[stack.Count - 1] is { Dict: not null, Key: null }) continue;
-                        if (stack.Count >= MaxObjectDepth) return null;
+                        if (stack.Count >= MaxObjectDepth)
+                        {
+                            // drop only the nested part (like PDFium), keeping the enclosing object intact
+                            SkipDeepContainer(b == '[');
+                            value = null;
+                            break;
+                        }
                         stack.Add(b == '[' ? new Frame { Array = [] } : new Frame { Dict = [] });
                         continue;
                     case (byte)'>':
@@ -382,11 +423,12 @@ internal static class PdfPreflight
                                 Position = word;
                                 return Unwind(stack);
                             }
-                            else value = null;
+                            else { value = null; isJunk = true; }
                         }
                         break;
                 }
                 if (stack == null || stack.Count == 0) return value;
+                Guard.ConsumeWork();
                 var open = stack[stack.Count - 1];
                 if (open.Array != null) open.Array.Add(value);
                 else if (open.Key == null)
@@ -399,7 +441,8 @@ internal static class PdfPreflight
                 }
                 else
                 {
-                    open.Dict![open.Key] = value;
+                    // do not let a junk keyword erase an earlier valid value for the same dictionary key
+                    if (!isJunk || !open.Dict!.ContainsKey(open.Key)) open.Dict![open.Key] = value;
                     open.Key = null;
                     stack[stack.Count - 1] = open;
                 }
@@ -419,26 +462,41 @@ internal static class PdfPreflight
             return (object?)stack[0].Array ?? stack[0].Dict;
         }
 
-        /// <summary>"12 0 R" where the word that starts at <paramref name="word"/> is the 12; the position is moved past it.</summary>
+        /// <summary>"12 0 R" where the word that starts at <paramref name="word"/> is the 12; supports comments and leading '+' as PDFium does.</summary>
         private Ref? Reference(int word)
         {
             var i = word;
+            if (i < Position && data[i] == '+') i++;
+            var digitsStart = i;
             long number = 0;
             for (; i < Position; i++)
             {
                 if (!IsDigit(data[i]) || number > MaxObjectNumber) return null;
                 number = number * 10 + (data[i] - '0');
             }
+            if (i == digitsStart) return null;
             i = Position;
-            while (i < end && Class[data[i]] == White) i++;
+            SkipWhiteAndComments(ref i);
+            if (i < end && data[i] == '+') i++;
             var generation = i;
             while (i < end && IsDigit(data[i])) i++;
-            if (i == generation) return null;
+            if (i == generation || (i < end && Class[data[i]] == Regular)) return null;
             var gap = i;
-            while (i < end && Class[data[i]] == White) i++;
+            SkipWhiteAndComments(ref i);
             if (i == gap || i >= end || data[i] != 'R' || (i + 1 < end && Class[data[i + 1]] == Regular)) return null;
             Position = i + 1;
             return new Ref((int)number);
+        }
+
+        private void SkipWhiteAndComments(ref int i)
+        {
+            while (i < end)
+            {
+                var b = data[i];
+                if (Class[b] == White) i++;
+                else if (b == '%') { while (i < end && data[i] is not (10 or 13)) i++; }
+                else break;
+            }
         }
     }
 
@@ -454,6 +512,7 @@ internal static class PdfPreflight
         private readonly int _base;
         /// <summary>Object number to offset in the file, to -2 - (object stream &lt;&lt; 32 | index), or to <see cref="Free"/>.</summary>
         private readonly Dictionary<int, long> _xref = [];
+        private readonly Dictionary<int, int> _xrefGen = [];
         private readonly Dictionary<int, object?> _objects = [];
         private readonly HashSet<int> _loading = [];
         private readonly Dictionary<int, ObjectStream?> _objectStreams = [];
@@ -461,10 +520,14 @@ internal static class PdfPreflight
         private readonly Dictionary<PdfStream, ArraySegment<byte>> _decoded = [];
         private long _decodedBytes, _objectStreamBytes, _readBytes;
         private bool _rebuilt;
+        private bool _cycleBlocked;
+        private int _lastEndStreamStart = -1, _lastEndStreamPos = -1;
+        private int _lastEndObjStart = -1, _lastEndObjPos = -1;
         private readonly Reading _reading;
         private Crypt? _crypt;
 
         public readonly Dict Root;
+        public bool HadDamagedDeflate;
 
         public Document(byte[] data, Reading reading)
         {
@@ -473,7 +536,7 @@ internal static class PdfPreflight
             _base = data.AsSpan(0, Math.Min(data.Length, 1024 + 4)).IndexOf("%PDF"u8);   // all that PDFium asks of a header
             if (_base < 0) throw Unreadable();
             bool read;
-            try { read = ReadXref() && _trailer.ContainsKey("Root"); }
+            try { read = ReadXref() && _trailer.Get("Root") is Ref; }
             catch (Exception e) when (e is IndexOutOfRangeException or ArgumentException or InvalidCastException or ArithmeticException) { read = false; }
             // the other readings are of the rebuilt table; what the damaged one says is still wanted (see Rebuild)
             if (reading.ByBytes || reading.DirectWins) read = false;
@@ -489,25 +552,45 @@ internal static class PdfPreflight
             // a trailer that is gone or names something else: the last object that says it is the catalogue
             if (root == null || (_rebuilt && !HasPages(root))) root = Catalog() ?? root;
             Root = root ?? throw Unreadable();
-            if (_crypt is { EncryptMetadata: false } && Root.Get("Metadata") is Ref metadata) _crypt.Plain = metadata.Number;
+            if (_crypt is { EncryptMetadata: false } && Root.Get("Metadata") is Ref metadata
+                && Load(metadata.Number) is PdfStream metaStream
+                && metaStream.Dict.Get("Type") as string == "Metadata"
+                && metaStream.Dict.Get("Subtype") as string == "XML")
+                _crypt.Plain = metadata.Number;
         }
 
-        /// <summary>Whether PDFium would count at least one page: it believes a positive /Count, and counts the kids otherwise.</summary>
+        /// <summary>Whether the page tree reaches at least one real leaf page (not only empty intermediate nodes).</summary>
         private bool HasPages(Dict root)
         {
             if (AsDict(root.Get("Pages")) is not { } pages) return false;
-            if (!pages.ContainsKey("Kids") || AsNumber(pages.Get("Count")) > 0) return true;
-            return Resolve(pages.Get("Kids")) is List<object?> kids && kids.Take(1024).Any(kid => AsDict(kid) != null);
+            if (!pages.ContainsKey("Kids")) return true;
+            var visited = new HashSet<Dict>(ReferenceEqualityComparer.Instance);
+            var stack = new Stack<Dict>();
+            stack.Push(pages);
+            var steps = 0;
+            while (stack.Count > 0 && ++steps <= 1024)
+            {
+                var node = stack.Pop();
+                if (!visited.Add(node)) continue;
+                if (Resolve(node.Get("Kids")) is not List<object?> kids) return true;
+                for (var i = Math.Min(kids.Count, 1024) - 1; i >= 0; i--)
+                {
+                    if (AsDict(kids[i]) is not { } kid) continue;
+                    if (!kid.ContainsKey("Kids")) return true;
+                    stack.Push(kid);
+                }
+            }
+            return false;
         }
 
         // ---- objects ----
 
         public object? Resolve(object? value)
         {
-            for (var hops = 0; value is Ref reference; hops++)
+            if (value is Ref reference)
             {
-                if (hops >= 32) return null;
                 value = Load(reference.Number);
+                if (value is Ref) return null; // PDFium does not chain indirect references to indirect references
             }
             return value;
         }
@@ -524,24 +607,49 @@ internal static class PdfPreflight
 
         public string? AsName(object? value) => Resolve(value) as string;
 
+        public string? AsNameOrString(object? value) => Resolve(value) switch
+        {
+            string s => s,
+            byte[] b => System.Text.Encoding.Latin1.GetString(b),
+            _ => null,
+        };
+
+        private const int MaxCachedObjects = 65_536;
+
         private object? Load(int number)
         {
             if (_objects.TryGetValue(number, out var known)) return known;
             if (!_xref.TryGetValue(number, out var entry) || entry == Free) return null;
             // an object can need another to be read (a stream its /Length); a chain of those is not followed far
-            if (_loading.Count >= 16 || !_loading.Add(number)) return null;
+            if (_loading.Count >= 16 || !_loading.Add(number))
+            {
+                _cycleBlocked = true;
+                return null;
+            }
+            var prevBlocked = _cycleBlocked;
+            _cycleBlocked = false;
             object? value;
+            bool blocked;
             try
             {
                 if (entry >= 0) value = entry < _data.Length ? Indirect(number, (int)entry) : null;
                 else
                 {
                     var packed = -(entry + 2);
-                    value = FromObjectStream(number, (int)(packed >> 32), (int)(packed & 0x7FFFFFFF), 0);
+                    value = FromObjectStream(number, (int)(packed >> 32), (int)(packed & 0x7FFFFFFF));
                 }
+                blocked = _cycleBlocked;
             }
-            finally { _loading.Remove(number); }
-            _objects[number] = value;
+            finally
+            {
+                _loading.Remove(number);
+                _cycleBlocked = prevBlocked || _cycleBlocked;
+            }
+            if (!blocked)
+            {
+                if (_objects.Count >= MaxCachedObjects) _objects.Clear();
+                _objects[number] = value;
+            }
             return value;
         }
 
@@ -553,9 +661,12 @@ internal static class PdfPreflight
             var parser = new Parser(_data, offset, _data.Length);
             end = offset;
             parser.SkipWhite();
+            if (parser.IsSignedOrDottedNumeric()) throw Unreadable();
             if (!parser.Integer(out var found) || found != number) return null;
             parser.SkipWhite();
+            if (parser.IsSignedOrDottedNumeric()) throw Unreadable();
             if (!parser.Integer(out var generation)) return null;
+            if (generation > 65535) throw Unreadable();
             parser.SkipWhite();
             if (!parser.Keyword("obj"u8)) return null;
             var value = parser.Object();
@@ -563,33 +674,69 @@ internal static class PdfPreflight
             if (value is not Dict dict) return value;
             parser.SkipWhite();
             if (!parser.Keyword("stream"u8)) return value;
-            var stream = Stream(dict, number, (int)Math.Min(generation, 65535), parser.Position);
+            var stream = Stream(dict, number, (int)generation, parser.Position);
             end = stream.Start + stream.Length;
             return stream;
         }
 
+        private bool IsWholeKeywordAt(int pos, ReadOnlySpan<byte> word)
+        {
+            if (pos < 0 || pos + word.Length > _data.Length) return false;
+            if (pos > 0 && Class[_data[pos - 1]] == Regular) return false;
+            var after = pos + word.Length;
+            if (after < _data.Length && Class[_data[after]] == Regular) return false;
+            return true;
+        }
+
+        private int FindWholeKeyword(int start, ReadOnlySpan<byte> word, ref int cachedStart, ref int cachedPos)
+        {
+            if (cachedStart >= 0 && start >= cachedStart && (cachedPos < 0 || start <= cachedPos))
+                return cachedPos;
+            var search = start;
+            var found = -1;
+            while (search < _data.Length)
+            {
+                var rel = _data.AsSpan(search).IndexOf(word);
+                if (rel < 0) break;
+                var pos = search + rel;
+                if (IsWholeKeywordAt(pos, word)) { found = pos; break; }
+                search = pos + 1;
+            }
+            cachedStart = start;
+            cachedPos = found;
+            return found;
+        }
+
         private PdfStream Stream(Dict dict, int number, int generation, int start)
         {
-            if (start < _data.Length && _data[start] == 13) start++;
-            if (start < _data.Length && _data[start] == 10) start++;
+            if (start < _data.Length)
+            {
+                if (_data[start] == 13)
+                {
+                    start++;
+                    if (start < _data.Length && _data[start] == 10) start++;
+                }
+                else if (_data[start] == 10) start++;
+                else throw Unreadable(); // non-EOL byte immediately after "stream" keyword
+            }
             var length = -1;
             if (AsNumber(dict.Get("Length")) is { } declared && declared >= 0 && start + declared <= _data.Length)
             {
                 var after = start + (int)declared;
-                while (after < _data.Length && Class[_data[after]] == White) after++;
-                if (_data.AsSpan(after).StartsWith("endstream"u8)) length = (int)declared;
+                var skipped = 0;
+                while (after < _data.Length && Class[_data[after]] == White && skipped < 16) { after++; skipped++; }
+                if (after < _data.Length && _data.AsSpan(after).StartsWith("endstream"u8) && IsWholeKeywordAt(after, "endstream"u8))
+                    length = (int)declared;
             }
             if (length < 0)
             {
-                // no length, or not the right one: the data ends at the next "endstream" or "endobj", whichever comes
-                // first, as PDFium decides
-                var rest = _data.AsSpan(start);
-                length = rest.IndexOf("endstream"u8);
-                var objectEnd = (length < 0 ? rest : rest.Slice(0, length)).IndexOf("endobj"u8);
-                if (objectEnd >= 0) length = objectEnd;
-                if (length < 0) length = rest.Length;
-                if (length > 0 && rest[length - 1] == 10) length--;
-                if (length > 0 && rest[length - 1] == 13) length--;
+                // no length, or not the right one: the data ends at the next whole "endstream" or "endobj"
+                var esPos = FindWholeKeyword(start, "endstream"u8, ref _lastEndStreamStart, ref _lastEndStreamPos);
+                var eoPos = FindWholeKeyword(start, "endobj"u8, ref _lastEndObjStart, ref _lastEndObjPos);
+                var endPos = esPos >= 0 && eoPos >= 0 ? Math.Min(esPos, eoPos) : esPos >= 0 ? esPos : eoPos >= 0 ? eoPos : _data.Length;
+                length = Math.Max(0, endPos - start);
+                if (length > 0 && _data[start + length - 1] == 10) length--;
+                if (length > 0 && _data[start + length - 1] == 13) length--;
             }
             return new PdfStream(dict, number, generation, start, length);
         }
@@ -602,15 +749,10 @@ internal static class PdfPreflight
             public byte[]? Data;
         }
 
-        private object? FromObjectStream(int number, int container, int index, int hops)
+        private object? FromObjectStream(int number, int container, int index)
         {
-            if (hops > 16 || ObjectStreamOf(container) is not { } stream) return null;
-            if ((uint)index >= (uint)stream.Numbers.Length || stream.Numbers[index] != number) index = Array.IndexOf(stream.Numbers, number);
-            if (index < 0)
-            {
-                // not in this one: the stream it extends may have it
-                return stream.Source.Dict.Get("Extends") is Ref extends ? FromObjectStream(number, extends.Number, -1, hops + 1) : null;
-            }
+            if (ObjectStreamOf(container) is not { } stream) return null;
+            if ((uint)index >= (uint)stream.Numbers.Length || stream.Numbers[index] != number) throw Unreadable();
             var data = stream.Data;
             if (data == null)
             {
@@ -619,7 +761,15 @@ internal static class PdfPreflight
                 Keep(data.Length);
             }
             var offset = (long)stream.First + stream.Offsets[index];
-            return offset >= 0 && offset < data.Length ? new Parser(data, (int)offset, data.Length).Object() : null;
+            if (offset < 0 || offset >= data.Length) return null;
+            var parser = new Parser(data, (int)offset, data.Length);
+            var obj = parser.Object();
+            if (obj is Dict)
+            {
+                parser.SkipWhite();
+                if (parser.Keyword("stream"u8)) throw Unreadable(); // streams are forbidden inside object streams
+            }
+            return obj;
         }
 
         /// <summary>Decoded object streams are kept while they are few: a document can hold thousands of them.</summary>
@@ -638,29 +788,42 @@ internal static class PdfPreflight
         {
             if (_objectStreams.TryGetValue(number, out var known)) return known;
             ObjectStream? result = null;
-            // an object stream lies in the file itself, never in another object stream
-            if (_xref.TryGetValue(number, out var entry) && entry >= 0 && Load(number) is PdfStream source
-                && AsNumber(source.Dict.Get("N")) is { } n && AsNumber(source.Dict.Get("First")) is { } first && n >= 0 && first >= 0)
+            var prevBlocked = _cycleBlocked;
+            _cycleBlocked = false;
+            bool blocked;
+            try
             {
-                var data = Decode(source).AsSpan().ToArray();
-                var head = new Parser(data, 0, (int)Math.Min(first, data.Length));
-                var count = (int)Math.Min(n, data.Length / 2 + 1);
-                var numbers = new List<int>();
-                var offsets = new List<int>();
-                for (var i = 0; i < count; i++)
+                // an object stream lies in the file itself, never in another object stream
+                if (_xref.TryGetValue(number, out var entry) && entry >= 0 && Load(number) is PdfStream source)
                 {
-                    if ((i & 1023) == 0) Guard.Check();
-                    head.SkipWhite();
-                    if (!head.Integer(out var objectNumber)) break;
-                    head.SkipWhite();
-                    if (!head.Integer(out var offset)) break;
-                    numbers.Add((int)Math.Min(objectNumber, int.MaxValue));
-                    offsets.Add((int)Math.Min(offset, int.MaxValue / 2));
+                    if (source.Dict.Get("Type") as string != "ObjStm" || source.Dict.ContainsKey("Extends")) throw Unreadable();
+                    if (source.Dict.Get("N") is not double n || source.Dict.Get("First") is not double first
+                        || n < 0 || first < 0 || n != Math.Truncate(n) || first != Math.Truncate(first))
+                        throw Unreadable();
+                    var data = Decode(source).AsSpan().ToArray();
+                    if (first > data.Length) throw Unreadable();
+                    var head = new Parser(data, 0, (int)first);
+                    var count = (int)Math.Min(n, data.Length / 2 + 1);
+                    if (count < (long)n) throw Unreadable();
+                    var numbers = new List<int>(Math.Min(count, 4096));
+                    var offsets = new List<int>(Math.Min(count, 4096));
+                    for (var i = 0; i < count; i++)
+                    {
+                        if ((i & 1023) == 0) Guard.Check();
+                        head.SkipWhite();
+                        if (!head.Integer(out var objectNumber) || objectNumber <= 0 || objectNumber > MaxObjectNumber) throw Unreadable();
+                        head.SkipWhite();
+                        if (!head.Integer(out var offset) || offset < 0 || (long)first + offset >= data.Length) throw Unreadable();
+                        numbers.Add((int)objectNumber);
+                        offsets.Add((int)offset);
+                    }
+                    result = new ObjectStream(source, (int)first, [.. numbers], [.. offsets]) { Data = data };
+                    Keep(data.Length);
                 }
-                result = new ObjectStream(source, (int)Math.Min(first, int.MaxValue / 2), [.. numbers], [.. offsets]) { Data = data };
-                Keep(data.Length);
+                blocked = _cycleBlocked;
             }
-            _objectStreams[number] = result;
+            finally { _cycleBlocked = prevBlocked || _cycleBlocked; }
+            if (!blocked) _objectStreams[number] = result;
             return result;
         }
 
@@ -668,8 +831,8 @@ internal static class PdfPreflight
 
         /// <summary>
         /// Reads the cross-reference sections the way PDFium does, so that both end up with the same object for a
-        /// number: tables first and, if that fails, cross-reference streams. False when neither can be read: PDFium
-        /// then scans the file for objects, and so does this reader.
+        /// number: tables or cross-reference streams (including mixed /Prev chains). Partial entries from a damaged
+        /// table are preserved for <see cref="Rebuild"/>.
         /// </summary>
         private bool ReadXref()
         {
@@ -678,10 +841,12 @@ internal static class PdfPreflight
             if (at < 0) return false;
             var parser = new Parser(_data, tailStart + at + 9, _data.Length);
             parser.SkipWhite();
+            if (parser.IsSignedOrDottedNumeric()) throw Unreadable(); // startxref with +/-/. causes parser differential with PDFium
             if (!parser.Integer(out var offset) || offset <= 0) return false;
-            if (Tables(offset)) return true;
-            _xref.Clear();
-            _trailer.Clear();
+            if (offset + _base >= _data.Length) return false;
+            var probe = new Parser(_data, (int)(offset + _base), _data.Length);
+            probe.SkipWhite();
+            if (probe.Keyword("xref"u8)) return Tables(offset);
             return Streams(offset);
         }
 
@@ -696,35 +861,61 @@ internal static class PdfPreflight
         }
 
         /// <summary>
-        /// A chain of cross-reference tables. The trailers are followed from the newest to the oldest, then the tables
-        /// are applied from the oldest to the newest, each followed by the cross-reference stream of a hybrid file.
+        /// A chain of cross-reference tables (with optional hybrid /XRefStm or mixed /Prev cross-reference streams).
         /// </summary>
         private bool Tables(long offset)
         {
-            var sections = new List<KeyValuePair<int, Dict>>();
+            var sections = new List<(int Pos, Dict Trailer, bool IsStream)>();
             var seen = new HashSet<long>();
             while (offset > 0)
             {
                 Guard.Check();
                 if (!seen.Add(offset) || seen.Count > 8192 || offset + _base >= _data.Length) return false;
-                if (Table((int)(offset + _base), null) is not { } trailer) return false;
-                sections.Add(new((int)(offset + _base), trailer));
-                Remember(trailer);
-                offset = (long)(AsNumber(trailer.Get("Prev")) ?? 0);
+                var pos = (int)(offset + _base);
+                if (Table(pos, null) is { } trailer)
+                {
+                    sections.Add((pos, trailer, false));
+                    Remember(trailer);
+                    offset = (long)(AsNumber(trailer.Get("Prev")) ?? 0);
+                }
+                else if (XrefStream(pos, apply: false) is { } streamTrailer)
+                {
+                    sections.Add((pos, streamTrailer, true));
+                    Remember(streamTrailer);
+                    var prev = AsNumber(streamTrailer.Get("Prev")) ?? 0;
+                    if (prev < 0) return false;
+                    offset = (long)prev;
+                }
+                else return false;
             }
             var entries = new List<(int Number, long Entry, int Generation)>();
             for (var i = sections.Count - 1; i >= 0; i--)
             {
+                if (sections[i].IsStream)
+                {
+                    if (XrefStream(sections[i].Pos, apply: true) == null) return false;
+                    continue;
+                }
                 entries.Clear();
-                if (Table(sections[i].Key, entries) == null) return false;
+                if (Table(sections[i].Pos, entries) == null) return false;
                 foreach (var (number, entry, generation) in entries)
                 {
-                    // PDFium leaves an object of an object stream alone when a later table gives it an offset
-                    if (entry != Free && generation == 0 && _xref.TryGetValue(number, out var known) && known < Free) continue;
+                    // a newer free entry does not hide an older live object in PDFium
+                    if (entry == Free)
+                    {
+                        if (!_xref.ContainsKey(number)) _xref[number] = Free;
+                        continue;
+                    }
+                    if (_xrefGen.TryGetValue(number, out var prevGen) && generation < prevGen) throw Unreadable();
                     _xref[number] = entry;
+                    _xrefGen[number] = generation;
                 }
-                // a hybrid file: the objects hidden from old readers are free in the table and listed in a stream
-                if (AsNumber(sections[i].Value.Get("XRefStm")) is > 0 and var hybrid && (hybrid + _base >= _data.Length || XrefStream((int)(hybrid + _base)) == null)) return false;
+                // hybrid /XRefStm: fail closed on multi-section oldest /XRefStm differential, or read on current section
+                if (AsNumber(sections[i].Trailer.Get("XRefStm")) is > 0 and var hybrid)
+                {
+                    if (sections.Count > 1 && i == sections.Count - 1) throw Unreadable();
+                    if (hybrid + _base >= _data.Length || XrefStream((int)(hybrid + _base), apply: true) == null) return false;
+                }
                 // PDFium checks that the first object of the oldest table is where the table says
                 if (i == sections.Count - 1 && !Verified()) return false;
             }
@@ -790,7 +981,7 @@ internal static class PdfPreflight
             return parser.Keyword("trailer"u8) ? parser.Object() as Dict : null;
         }
 
-        /// <summary>A chain of cross-reference streams, from the newest to the oldest.</summary>
+        /// <summary>A chain of cross-reference streams, from the newest to the oldest (or mixed into a table).</summary>
         private bool Streams(long offset)
         {
             var seen = new HashSet<long>();
@@ -798,7 +989,21 @@ internal static class PdfPreflight
             {
                 Guard.Check();
                 if (offset + _base >= _data.Length || !seen.Add(offset) || seen.Count > 8192) return false;
-                if (XrefStream((int)(offset + _base)) is not { } trailer) return false;
+                var pos = (int)(offset + _base);
+                Dict? trailer = XrefStream(pos, apply: true);
+                if (trailer == null)
+                {
+                    // handle mixed stream -> table /Prev chain
+                    var entries = new List<(int Number, long Entry, int Generation)>();
+                    trailer = Table(pos, entries);
+                    if (trailer == null) return false;
+                    foreach (var (number, entry, generation) in entries)
+                    {
+                        if (_xref.TryGetValue(number, out var known) && known != Free) continue;
+                        _xref[number] = entry;
+                        _xrefGen[number] = generation;
+                    }
+                }
                 Remember(trailer);
                 var previous = AsNumber(trailer.Get("Prev")) ?? 0;
                 if (previous < 0) return false;
@@ -808,17 +1013,17 @@ internal static class PdfPreflight
         }
 
         /// <summary>
-        /// A cross-reference stream: binary entries of the widths in /W; its dictionary is the trailer. An entry is
-        /// taken only for an object that has none yet or is free, as PDFium does: the newest stream is read first, and
-        /// an object that a newer stream frees is still found in an older one.
+        /// A cross-reference stream: binary entries of the widths in /W; its dictionary is the trailer.
+        /// Rejects truncated ranges, malformed /Index arrays, and >32-bit offsets.
         /// </summary>
-        private Dict? XrefStream(int position)
+        private Dict? XrefStream(int position, bool apply = true)
         {
             var parser = new Parser(_data, position, _data.Length);
             parser.SkipWhite();
             if (!parser.Integer(out var number)) return null;
             parser.SkipWhite();
             if (!parser.Integer(out var generation)) return null;
+            if (generation > 65535) throw Unreadable();
             parser.SkipWhite();
             if (!parser.Keyword("obj"u8) || parser.Object() is not Dict dict) return null;
             parser.SkipWhite();
@@ -827,17 +1032,23 @@ internal static class PdfPreflight
             var w = new int[3];
             for (var i = 0; i < 3; i++)
             {
-                if (widths[i] is not double width || width < 0 || width > 8) return null;
+                if (widths[i] is not double width || width < 0 || width > 8 || width != Math.Truncate(width)) return null;
                 w[i] = (int)width;
             }
             var length = w[0] + w[1] + w[2];
             if (length == 0) return null;
-            var stream = Stream(dict, (int)Math.Min(number, int.MaxValue), (int)Math.Min(generation, 65535), parser.Position);
+            if (!apply) return dict;
+            var stream = Stream(dict, (int)Math.Min(number, int.MaxValue), (int)generation, parser.Position);
             var data = Decode(stream, encrypted: false);
             var ranges = new List<long>();
-            if (Resolve(dict.Get("Index")) is List<object?> index)
+            if (dict.ContainsKey("Index"))
             {
-                foreach (var value in index) ranges.Add(value is double d && d >= 0 ? (long)d : 0);
+                if (Resolve(dict.Get("Index")) is not List<object?> index || index.Count == 0 || (index.Count & 1) != 0) throw Unreadable();
+                foreach (var value in index)
+                {
+                    if (value is not double d || d < 0 || d != Math.Truncate(d) || d > MaxObjectNumber) throw Unreadable();
+                    ranges.Add((long)d);
+                }
             }
             else
             {
@@ -847,22 +1058,31 @@ internal static class PdfPreflight
             var bytes = data.Array!;
             var at = data.Offset;
             var end = data.Offset + data.Count;
+            var pending = new List<(int Number, long Entry)>();
             for (var range = 0; range + 1 < ranges.Count; range += 2)
             {
                 for (long i = 0; i < ranges[range + 1]; i++, at += length)
                 {
-                    if (at + length > end) return dict;
+                    if (at + length > end) return null; // truncated xref stream: do not apply partial entries
                     if ((i & 1023) == 1023) Guard.Check();
                     var objectNumber = ranges[range] + i;
                     if (objectNumber <= 0 || objectNumber > MaxObjectNumber) continue;
-                    if (_xref.TryGetValue((int)objectNumber, out var known) && known != Free) continue;
                     var type = w[0] == 0 ? 1 : Field(bytes, at, w[0]);
                     var second = Field(bytes, at + w[0], w[1]);
                     var third = Field(bytes, at + w[0] + w[1], w[2]);
-                    if (type == 1) _xref[(int)objectNumber] = second > 0 && second + _base < _data.Length ? second + _base : Free;
-                    else if (type == 2 && second > 0 && second <= MaxObjectNumber) _xref[(int)objectNumber] = -2 - (second << 32 | (third & 0x7FFFFFFF));
-                    else if (type == 0) _xref[(int)objectNumber] = Free;
+                    if (type == 1)
+                    {
+                        if (second > int.MaxValue) throw Unreadable(); // 64-bit vs 32-bit offset differential with PDFium
+                        pending.Add(((int)objectNumber, second > 0 && second + _base < _data.Length ? second + _base : Free));
+                    }
+                    else if (type == 2 && second > 0 && second <= MaxObjectNumber) pending.Add(((int)objectNumber, -2 - (second << 32 | (third & 0x7FFFFFFF))));
+                    else if (type == 0) pending.Add(((int)objectNumber, Free));
                 }
+            }
+            foreach (var (objNum, entry) in pending)
+            {
+                if (_xref.TryGetValue(objNum, out var known) && known != Free) continue;
+                _xref[objNum] = entry;
             }
             return dict;
         }
@@ -965,6 +1185,7 @@ internal static class PdfPreflight
             // the last two numbers read, and where the first of them stands
             long first = -1, second = -1;
             int firstAt = 0, secondAt = 0, words = 0;
+            bool firstSpecial = false, secondSpecial = false;
             for (var position = _base; ;)
             {
                 if ((++words & 1023) == 0) Guard.Check();
@@ -992,11 +1213,17 @@ internal static class PdfPreflight
                     continue;
                 }
                 var numeric = true;
-                for (; position < data.Length && Class[data[position]] == Regular; position++) numeric &= IsNumeric(data[position]);
+                var hasSignOrDot = false;
+                for (; position < data.Length && Class[data[position]] == Regular; position++)
+                {
+                    var ch = data[position];
+                    numeric &= IsNumeric(ch);
+                    if (ch is (byte)'+' or (byte)'-' or (byte)'.') hasSignOrDot = true;
+                }
                 if (numeric)
                 {
-                    (first, firstAt) = (second, secondAt);
-                    (second, secondAt) = ((long)Math.Min(Math.Abs(Number(data, word, position)), int.MaxValue), word);
+                    (first, firstAt, firstSpecial) = (second, secondAt, secondSpecial);
+                    (second, secondAt, secondSpecial) = ((long)Math.Min(Math.Abs(Number(data, word, position)), int.MaxValue), word, hasSignOrDot);
                     continue;
                 }
                 var text = data.AsSpan(word, position - word);
@@ -1008,11 +1235,13 @@ internal static class PdfPreflight
                 }
                 else if (text.SequenceEqual("obj"u8) && first >= 0 && second >= 0)
                 {
+                    if (firstSpecial || secondSpecial) throw Unreadable(); // signed/dotted object header differential with PDFium
                     var value = Indirect((int)first, firstAt, out var end);
                     position = Math.Max(position, end);
                     found.Add((int)first, (int)second, firstAt, value);
                 }
                 first = second = -1;
+                firstSpecial = secondSpecial = false;
             }
             return found;
         }
@@ -1023,16 +1252,21 @@ internal static class PdfPreflight
             var found = new Found();
             var data = _data.AsSpan();
             int from = _base, nextObject = -2, nextTrailer = -2, seen = 0;
+            long scannedBytes = 0;
+            var maxScannedBytes = Math.Max((long)_data.Length * 8, 8L << 20);
             while (true)
             {
-                if ((++seen & 255) == 0) Guard.Check();
+                if ((++seen & 31) == 0) Guard.Check();
                 if (nextObject != -1 && nextObject < from) nextObject = IndexOf(data, "obj"u8, from);
                 if (nextTrailer != -1 && nextTrailer < from) nextTrailer = IndexOf(data, "trailer"u8, from);
                 if (nextObject < 0 && nextTrailer < 0) break;
                 if (nextTrailer >= 0 && (nextObject < 0 || nextTrailer < nextObject))
                 {
                     from = nextTrailer + 7;
-                    if (new Parser(_data, from, _data.Length).Object() is Dict trailer) found.Merge(trailer);
+                    var trailerParser = new Parser(_data, from, _data.Length);
+                    if (trailerParser.Object() is Dict trailer) found.Merge(trailer);
+                    scannedBytes += Math.Max(0, trailerParser.Position - from);
+                    if (scannedBytes > maxScannedBytes) throw TooMuch();
                     continue;
                 }
                 var at = nextObject;
@@ -1050,7 +1284,9 @@ internal static class PdfPreflight
                 while (i >= 0 && IsDigit(data[i])) i--;
                 if (i == numberEnd || numberEnd - i > 9 || generationEnd - generationStart > 8) continue;   // whatever stands before the number
                 var number = (int)Number(_data, i + 1, numberEnd + 1);
-                var value = Indirect(number, i + 1, out _);
+                var value = Indirect(number, i + 1, out var objEnd);
+                scannedBytes += Math.Max(0, objEnd - (i + 1));
+                if (scannedBytes > maxScannedBytes) throw TooMuch();
                 found.Add(number, (int)Number(_data, generationStart, generationEnd + 1), i + 1, value);
                 // what lies inside a stream is data, whatever it looks like
                 if (value is PdfStream stream) from = Math.Max(from, stream.Start + stream.Length);
@@ -1109,14 +1345,21 @@ internal static class PdfPreflight
         private void Encryption()
         {
             _crypt = null;
-            if (AsDict(_trailer.Get("Encrypt")) is not { } encrypt) return;
+            var rawEncryptRef = _trailer.Get("Encrypt");
+            if (rawEncryptRef is Ref encRef && _xref.TryGetValue(encRef.Number, out var encEntry) && encEntry < Free)
+                throw Unreadable(); // /Encrypt cannot live inside an object stream
+            var encryptObj = Resolve(rawEncryptRef);
+            if (encryptObj is PdfStream) throw Unreadable(); // /Encrypt as a stream causes a parser differential with PDFium
+            if (encryptObj is not Dict encrypt) return;
             if (AsName(encrypt.Get("Filter")) != "Standard") throw Protected();
             var version = (int)(AsNumber(encrypt.Get("V")) ?? 0);
             var revision = (int)(AsNumber(encrypt.Get("R")) ?? 0);
             var o = Resolve(encrypt.Get("O")) as byte[] ?? [];
             var u = Resolve(encrypt.Get("U")) as byte[] ?? [];
             var permissions = unchecked((uint)(long)(AsNumber(encrypt.Get("P")) ?? 0));
-            var encryptMetadata = Resolve(encrypt.Get("EncryptMetadata")) as bool? ?? true;
+            var rawMeta = encrypt.Get("EncryptMetadata");
+            if (rawMeta is Ref) throw Unreadable(); // indirect /EncryptMetadata causes a differential with PDFium
+            var encryptMetadata = rawMeta as bool? ?? true;
             var id = Resolve(_trailer.Get("ID")) is List<object?> { Count: > 0 } ids ? Resolve(ids[0]) as byte[] ?? [] : [];
 
             // what the streams are encrypted with
@@ -1124,12 +1367,16 @@ internal static class PdfPreflight
             var bits = (int)(AsNumber(encrypt.Get("Length")) ?? 40);
             if (version >= 4)
             {
-                var filter = AsName(encrypt.Get("StmF")) ?? "Identity";
+                var stmFVal = Resolve(encrypt.Get("StmF"));
+                if (stmFVal is byte[]) throw Unreadable(); // /StmF written as a string causes a differential with PDFium
+                var filter = stmFVal as string ?? "Identity";
                 var filters = AsDict(encrypt.Get("CF"));
                 if (filter == "Identity") method = 0;
                 else if (filters != null && AsDict(filters.Get(filter)) is { } crypt)
                 {
-                    method = AsName(crypt.Get("CFM")) switch { "AESV2" => 2, "AESV3" => 3, "None" => 0, _ => 1 };
+                    var cfmVal = Resolve(crypt.Get("CFM"));
+                    if (cfmVal is byte[]) throw Unreadable();
+                    method = (cfmVal as string) switch { "V2" => 1, "AESV2" => 2, "AESV3" => 3, _ => throw Unreadable() };
                     var own = (int)(AsNumber(crypt.Get("Length")) ?? 0);
                     if (version == 4) bits = own != 0 ? own : (int)(AsNumber(encrypt.Get("Length")) ?? 128);
                 }
@@ -1141,12 +1388,14 @@ internal static class PdfPreflight
             byte[]? key;
             if (revision is >= 2 and <= 4)
             {
+                if (version is < 1 or > 4 || method == 3) throw Unreadable();
                 key = UserKey([], o, u, permissions, id, revision, keyLength, encryptMetadata);
                 // no user password that opens it: the owner password may be the empty one
                 if (key == null && o.Length >= 32) key = UserKey(OwnerToUser(o, revision, keyLength), o, u, permissions, id, revision, keyLength, encryptMetadata);
             }
             else if (revision is 5 or 6)
             {
+                if (version != 5 || (method != 0 && method != 3)) throw Unreadable();
                 var ue = Resolve(encrypt.Get("UE")) as byte[] ?? [];
                 var oe = Resolve(encrypt.Get("OE")) as byte[] ?? [];
                 if (u.Length < 48 || o.Length < 48) throw Protected();
@@ -1155,11 +1404,16 @@ internal static class PdfPreflight
                     key = AesCbc(Hash(revision, [], u.AsSpan(40, 8), default), new byte[16], ue, 0, 32, decrypt: true);
                 else if (oe.Length >= 32 && Hash(revision, [], o.AsSpan(32, 8), u.AsSpan(0, 48)).AsSpan().SequenceEqual(o.AsSpan(0, 32)))
                     key = AesCbc(Hash(revision, [], o.AsSpan(40, 8), u.AsSpan(0, 48)), new byte[16], oe, 0, 32, decrypt: true);
-                if (method is 1 or 2) method = 3;
+                if (key != null && method == 3 && key.Length != 32) throw Unreadable();
             }
             else throw Protected();
             if (key == null) throw Protected();
             _crypt = new Crypt(key, method, encryptMetadata);
+            // discard anything loaded before the encryption key was established
+            _objects.Clear();
+            _objectStreams.Clear();
+            _decoded.Clear();
+            _decodedBytes = 0;
         }
 
         /// <summary>The file key of revisions 2 to 4 for a user password, or null when that is not the password.</summary>
@@ -1297,12 +1551,24 @@ internal static class PdfPreflight
                 key = md5.ComputeHash(input).AsSpan(0, Math.Min(key.Length + 5, 16)).ToArray();
             }
             if (crypt.Method == 1) return Rc4(key, data);
-            // AES in CBC mode: the first block is the initialisation vector, the last one ends in padding
+            // AES in CBC mode: the first block is the initialisation vector, the last one ends in valid PKCS#7 padding
             var blocks = (data.Length - 16) / 16 * 16;
             if (blocks <= 0) return [];
             var plain = AesCbc(key, data.Slice(0, 16).ToArray(), _data, stream.Start + 16, blocks, decrypt: true);
-            var padding = plain[plain.Length - 1];
-            return padding is >= 1 and <= 16 ? plain.AsSpan(0, plain.Length - padding).ToArray() : plain;
+            if ((data.Length - 16) % 16 == 0)
+            {
+                var padding = plain[plain.Length - 1];
+                if (padding is >= 1 and <= 16 && padding <= plain.Length)
+                {
+                    var valid = true;
+                    for (var i = plain.Length - padding; i < plain.Length; i++)
+                    {
+                        if (plain[i] != padding) { valid = false; break; }
+                    }
+                    if (valid) return plain.AsSpan(0, plain.Length - padding).ToArray();
+                }
+            }
+            return plain;
         }
 
         // ---- filters ----
@@ -1321,6 +1587,7 @@ internal static class PdfPreflight
         /// <summary>The decoded data of a content stream; small ones are remembered, a form is often drawn many times.</summary>
         public ArraySegment<byte> Content(PdfStream stream)
         {
+            if (_crypt is { Plain: >= 0 } crypt && stream.Number == crypt.Plain) throw Unreadable();
             if (_decoded.TryGetValue(stream, out var known))
             {
                 Charge(known.Count);
@@ -1329,40 +1596,43 @@ internal static class PdfPreflight
             var data = Decode(stream);
             if (data.Count <= 1 << 20)
             {
-                if (_decodedBytes > 32 << 20)
+                if (data.Array != null && data.Array.Length > Math.Max(data.Count * 2, 4096))
+                    data = new ArraySegment<byte>(data.AsSpan().ToArray());
+                var retained = data.Array?.Length ?? data.Count;
+                if (_decodedBytes + retained > 32 << 20)
                 {
                     _decoded.Clear();
                     _decodedBytes = 0;
                 }
                 _decoded[stream] = data;
-                _decodedBytes += data.Count;
+                _decodedBytes += retained;
             }
             return data;
         }
 
         /// <summary>
-        /// The data of a stream with its filters undone, as PDFium hands it to its content parser: a filter that is not
-        /// one of the five general ones (an image codec, an unknown name) ends the decoding and what there is at that
-        /// point is the data; /Crypt is passed over; a damaged or truncated stream gives what could be decoded of it;
-        /// and when nothing at all comes out, the bytes of the file are the data. None of these is refused: PDFium
-        /// draws them (measured), so they are measured as PDFium reads them.
+        /// The data of a stream with its filters undone, as PDFium hands it to its content parser.
+        /// Fails closed on ambiguous /Filter or /DecodeParms combinations where pre-flight and PDFium could disagree.
         /// </summary>
         public ArraySegment<byte> Decode(PdfStream stream, bool encrypted = true)
         {
             var raw = new ArraySegment<byte>(_data, stream.Start, stream.Length);
-            if (encrypted && _crypt is { Method: not 0 } crypt && stream.Number != crypt.Plain && stream.Dict.Get("Type") as string != "XRef")
+            if (encrypted && _crypt is { Method: not 0 } crypt && stream.Number != crypt.Plain)
                 raw = new ArraySegment<byte>(Decrypt(stream, crypt));
             var data = raw;
             var filter = Resolve(stream.Dict.Get("Filter"));
-            var parameters = Resolve(stream.Dict.Get("DecodeParms") ?? stream.Dict.Get("DP"));
+            var parameters = Resolve(stream.Dict.Get("DecodeParms"));
             if (filter is string single) Apply(single, AsDict(parameters), ref data);
             else if (filter is List<object?> filters)
             {
+                if (filters.Count > 32) throw TooMuch();
+                if (parameters is Dict) throw Unreadable(); // dict /DecodeParms on array /Filter causes differential with PDFium
                 var each = parameters as List<object?>;
-                for (var i = 0; i < filters.Count && i < 32; i++)
+                for (var i = 0; i < filters.Count; i++)
                 {
-                    var own = each != null ? (i < each.Count ? AsDict(each[i]) : null) : filters.Count == 1 ? AsDict(parameters) : null;
-                    if (!Apply(AsName(filters[i]), own, ref data)) break;
+                    var name = AsName(filters[i]) ?? throw Unreadable();
+                    var own = each != null && i < each.Count ? AsDict(each[i]) : null;
+                    if (!Apply(name, own, ref data)) break;
                 }
             }
             if (data.Count == 0) data = raw;
@@ -1379,7 +1649,14 @@ internal static class PdfPreflight
                     data = Predicted(Inflate(data), parameters);
                     return true;
                 case "LZWDecode" or "LZW":
-                    data = Predicted(Lzw(data, (AsNumber(parameters?.Get("EarlyChange")) ?? 1) != 0), parameters);
+                    var earlyChange = true;
+                    if (parameters?.Get("EarlyChange") is { } ecObj)
+                    {
+                        var ecVal = Resolve(ecObj);
+                        if (ecVal is not double ecNum || ecNum is not (0 or 1)) throw Unreadable();
+                        earlyChange = ecNum != 0;
+                    }
+                    data = Predicted(Lzw(data, earlyChange), parameters);
                     return true;
                 case "ASCII85Decode" or "A85":
                     data = Ascii85(data);
@@ -1420,7 +1697,7 @@ internal static class PdfPreflight
             public ArraySegment<byte> Segment => new(_buffer, 0, Length);
         }
 
-        private static ArraySegment<byte> Inflate(ArraySegment<byte> input)
+        private ArraySegment<byte> Inflate(ArraySegment<byte> input)
         {
             // zlib's two-byte header, which DeflateStream does not read; zlib (and so PDFium) decodes nothing without a valid one
             if (input.Count < 2) return default;
@@ -1430,10 +1707,9 @@ internal static class PdfPreflight
             var failedAt = Pump(input, sink, int.MaxValue);
             if (failedAt >= 0)
             {
-                // Damaged data. PDFium keeps every byte up to the damage (a stream cut short or broken at its end is
-                // common), while the inflater here fails for all it was given at once and what it had decoded of that
-                // is lost. Decoded again, the part where it failed handed over one byte at a time: it then gives out
-                // everything that comes before the damage.
+                HadDamagedDeflate = true;
+                // Damaged data: trickle-decode so any bomb before the damage still surfaces as ResourceLimitExceededException;
+                // if no limit is hit, Scan.Pages fails closed because DeflateStream may lose symbols in the last byte before damage.
                 sink.Length = 0;
                 Pump(input, sink, Math.Max(0, failedAt - (1 << 16)));
             }
@@ -1480,22 +1756,38 @@ internal static class PdfPreflight
             public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         }
 
-        /// <summary>Undoes the PNG (10 to 15) or TIFF (2) predictor that /DecodeParms names.</summary>
+        /// <summary>Undoes the PNG (10 to 15) or TIFF (2) predictor that /DecodeParms names; rejects invalid parameters.</summary>
         private ArraySegment<byte> Predicted(ArraySegment<byte> input, Dict? parameters)
         {
-            var predictor = (int)(AsNumber(parameters?.Get("Predictor")) ?? 1);
-            if (predictor < 2 || parameters == null || input.Count == 0) return input;
-            var colours = (long)Math.Min(Math.Max(AsNumber(parameters.Get("Colors")) ?? 1, 1), 1 << 16);
-            var bits = (long)Math.Min(Math.Max(AsNumber(parameters.Get("BitsPerComponent")) ?? 8, 1), 32);
-            var columns = (long)Math.Min(Math.Max(AsNumber(parameters.Get("Columns")) ?? 1, 1), 1 << 28);
+            if (parameters == null || input.Count == 0) return input;
+            var rawPred = parameters.Get("Predictor");
+            if (rawPred == null) return input;
+            if (AsNumber(rawPred) is not { } predNum || predNum != Math.Truncate(predNum)) throw Unreadable();
+            var predictor = (int)predNum;
+            if (predictor == 1) return input;
+            if (predictor is not (2 or (>= 10 and <= 15))) throw Unreadable();
+
+            long IntParam(string key, long fallback, long min, long max)
+            {
+                var raw = parameters.Get(key);
+                if (raw == null) return fallback;
+                if (AsNumber(raw) is not { } d || d != Math.Truncate(d) || d < min || d > max) throw Unreadable();
+                return (long)d;
+            }
+            var colours = IntParam("Colors", 1, 1, 1 << 16);
+            var bits = IntParam("BitsPerComponent", 8, 1, 16);
+            if (bits is not (1 or 2 or 4 or 8 or 16)) throw Unreadable();
+            var columns = IntParam("Columns", 1, 1, 1 << 28);
+            var rowBits = (double)colours * bits * columns;
+            if (rowBits > (double)MaxStreamBytes * 8) throw TooLarge();
             var rowBytes = (colours * bits * columns + 7) / 8;
-            if (rowBytes > MaxStreamBytes) return input;
+            if (rowBytes > MaxStreamBytes) throw TooLarge();
             var row = (int)rowBytes;
             var pixel = (int)Math.Max(1, (colours * bits + 7) / 8);
             var data = input.Array!;
             if (predictor == 2)
             {
-                if (bits != 8) return input;
+                if (bits != 8) throw Unreadable();
                 var output = input.AsSpan().ToArray();
                 for (var start = 0; start < output.Length; start += row)
                 {
@@ -1505,6 +1797,7 @@ internal static class PdfPreflight
                 return new ArraySegment<byte>(output);
             }
             var rows = (input.Count + row) / (row + 1);
+            if ((long)rows * row > MaxStreamBytes) throw TooLarge();
             var result = new byte[(long)rows * row];
             var written = 0;
             for (int at = input.Offset, end = input.Offset + input.Count, line = 0; at < end; line++)
@@ -1571,7 +1864,7 @@ internal static class PdfPreflight
                     previous = -1;
                     continue;
                 }
-                if (code > next || (code == next && previous < 0) || (code >= 258 && previous < 0)) break;   // damaged
+                if (code > next || (code == next && previous < 0) || (code >= 258 && previous < 0)) throw Unreadable();   // damaged LZW code
                 // the bytes of a code, last one first
                 var length = 0;
                 var walk = code == next ? previous : code;
@@ -1606,21 +1899,29 @@ internal static class PdfPreflight
             var count = 0;
             for (int i = input.Offset, end = input.Offset + input.Count; i < end; i++)
             {
+                if ((i & 4095) == 0) Guard.Check();
                 var b = data[i];
-                if (b == '~') break;
-                if (b == 'z' && count == 0)
+                if (b == '~')
                 {
+                    if (i + 1 >= end || data[i + 1] != '>') throw Unreadable();
+                    break;
+                }
+                if (Class[b] == White) continue;
+                if (b == 'z')
+                {
+                    if (count != 0) throw Unreadable();
                     sink.Reserve(4);
                     for (var n = 0; n < 4; n++) sink.Add(0);
                     continue;
                 }
-                if (b < '!' || b > 'u') continue;
+                if (b < '!' || b > 'u') throw Unreadable();
                 group = group * 85 + (uint)(b - '!');
                 if (++count < 5) continue;
                 for (var n = 0; n < 4; n++) sink.Add((byte)(group >> (24 - 8 * n)));
                 group = 0;
                 count = 0;
             }
+            if (count == 1) throw Unreadable();
             if (count > 1)
             {
                 for (var n = count; n < 5; n++) group = group * 85 + 84;
@@ -1637,17 +1938,21 @@ internal static class PdfPreflight
             return new ArraySegment<byte>(bytes.ToArray());
         }
 
+        private const int MaxRunLengthBytes = 20 << 20; // PDFium rejects RunLengthDecode output past 20 MB
+
         private static ArraySegment<byte> RunLength(ArraySegment<byte> input)
         {
             var sink = new Sink(input.Count * 2);
             var data = input.Array!;
             for (int i = input.Offset, end = input.Offset + input.Count; i < end;)
             {
+                if ((i & 4095) == 0) Guard.Check();
                 var length = data[i++];
                 if (length == 128) break;
                 if (length < 128)
                 {
                     var count = Math.Min(length + 1, end - i);
+                    if (sink.Length + count > MaxRunLengthBytes) throw TooLarge();
                     sink.Reserve(count);
                     Array.Copy(data, i, sink.Buffer, sink.Length, count);
                     sink.Length += count;
@@ -1656,6 +1961,7 @@ internal static class PdfPreflight
                 else if (i < end)
                 {
                     var count = 257 - length;
+                    if (sink.Length + count > MaxRunLengthBytes) throw TooLarge();
                     sink.Reserve(count);
                     sink.Buffer.AsSpan(sink.Length, count).Fill(data[i++]);
                     sink.Length += count;
@@ -1734,11 +2040,14 @@ internal static class PdfPreflight
     /// </summary>
     private sealed class Scan(Document source)
     {
+        private const int MaxTransparencyGroups = 16;
         private readonly Document _document = source;
         private readonly Dictionary<Measured, Cost> _memo = [];
+        private readonly Dictionary<Dict, long> _maxType3Glyph = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<object> _visiting = new(ReferenceEqualityComparer.Instance);
         private long _scanned, _live;
-        private int _measured;
+        private int _measured, _groupDepth;
+        private double _pagePatternCells, _pageDrawnPatternCells;
         private Dict? _pageResources;
         private double _pageWidth, _pageHeight;
 
@@ -1748,7 +2057,7 @@ internal static class PdfPreflight
 
         /// <summary>
         /// Checks the first pages in the order of the page tree, as PDFium walks it: a kid without /Kids is a page
-        /// whatever its /Type, a kid that is no dictionary counts as a page that cannot be loaded, /Count is not used,
+        /// whatever its /Type, a kid whose /Kids is not an array is skipped (matching PDFium), /Count is not used,
         /// and a tree that leads back into itself is followed until it is 1024 levels deep.
         /// </summary>
         public void Pages(int maxPages)
@@ -1757,6 +2066,7 @@ internal static class PdfPreflight
             if (_document.Resolve(pages.Get("Kids")) is not List<object?> rootKids)
             {
                 Page(pages, null);
+                if (_document.HadDamagedDeflate) throw Unreadable();
                 return;
             }
             var stack = new List<(Dict Node, List<object?> Kids, int Next, Dict? Resources)> { (pages, rootKids, 0, _document.AsDict(pages.Get("Resources"))) };
@@ -1779,9 +2089,10 @@ internal static class PdfPreflight
                     continue;
                 }
                 if (ReferenceEquals(kid, top.Node)) continue;
-                if (_document.Resolve(kid.Get("Kids")) is List<object?> kids)
+                if (kid.ContainsKey("Kids"))
                 {
-                    if (stack.Count >= 1024) return;
+                    if (_document.Resolve(kid.Get("Kids")) is not List<object?> kids) continue; // non-array /Kids is skipped by PDFium
+                    if (stack.Count >= 1024) break;
                     stack.Add((kid, kids, 0, _document.AsDict(kid.Get("Resources")) ?? top.Resources));
                 }
                 else
@@ -1790,6 +2101,7 @@ internal static class PdfPreflight
                     done++;
                 }
             }
+            if (_document.HadDamagedDeflate) throw Unreadable();
         }
 
         /// <summary>An attribute of a page that its ancestors can supply, found along /Parent as PDFium does.</summary>
@@ -1807,11 +2119,21 @@ internal static class PdfPreflight
         {
             _pageWidth = 612;
             _pageHeight = 792;
-            if (Inherited(page, "MediaBox") is List<object?> { Count: >= 4 } box)
+            if (Inherited(page, "MediaBox") is List<object?> { Count: 4 } box)
             {
                 var width = Math.Abs((_document.AsNumber(box[2]) ?? 0) - (_document.AsNumber(box[0]) ?? 0));
                 var height = Math.Abs((_document.AsNumber(box[3]) ?? 0) - (_document.AsNumber(box[1]) ?? 0));
                 if (width > 0 && height > 0) (_pageWidth, _pageHeight) = (width, height);
+            }
+            if (Inherited(page, "CropBox") is List<object?> { Count: 4 } crop)
+            {
+                var cw = Math.Abs((_document.AsNumber(crop[2]) ?? 0) - (_document.AsNumber(crop[0]) ?? 0));
+                var ch = Math.Abs((_document.AsNumber(crop[3]) ?? 0) - (_document.AsNumber(crop[1]) ?? 0));
+                if (cw > 0 && ch > 0)
+                {
+                    _pageWidth = Math.Min(_pageWidth, cw);
+                    _pageHeight = Math.Min(_pageHeight, ch);
+                }
             }
             var resources = Inherited(page, "Resources") switch { Dict dict => dict, PdfStream stream => stream.Dict, _ => null };
             var own = _document.AsDict(page.Get("Resources"));
@@ -1824,7 +2146,10 @@ internal static class PdfPreflight
         private void Measure(Dict page, Dict? resources)
         {
             _memo.Clear();
+            _maxType3Glyph.Clear();
             _scanned = 0;
+            _pagePatternCells = 0;
+            _pageDrawnPatternCells = 0;
             if (_measured++ > 0) _document.NextPage();
             _pageResources = resources;
             long work = 0;
@@ -1849,42 +2174,111 @@ internal static class PdfPreflight
                 }
                 work = new Content(this, joined.GetBuffer(), 0, (int)joined.Length, resources, 1, 1).Run();
             }
-            // the appearance streams of the annotations are drawn with the page
+            // the appearance streams of the annotations (and annotations PDFium synthesises appearances for)
             if (_document.Resolve(page.Get("Annots")) is not List<object?> annotations) return;
+            if (annotations.Count > 10_000) throw TooMuch();
             foreach (var entry in annotations)
             {
                 Guard.Check();
-                if (_document.AsDict(entry) is not { } annotation || _document.AsDict(annotation.Get("AP")) is not { } appearance) continue;
-                // the normal appearance is one stream, or one stream for each state of the annotation: all are measured
-                var normal = _document.Resolve(appearance.Get("N"));
-                if (normal is PdfStream stream) work += Appearance(stream, annotation, resources);
-                else if (normal is Dict states)
+                if (_document.AsDict(entry) is not { } annotation) continue;
+                if (_document.AsDict(annotation.Get("AP")) is { } appearance)
                 {
-                    foreach (var state in states.Values.Take(256))
+                    // the normal appearance is one stream, or one stream per state: measure /AS first, then remaining states
+                    var normal = _document.Resolve(appearance.Get("N"));
+                    if (normal is PdfStream stream) work += Appearance(stream, annotation, resources);
+                    else if (normal is Dict states)
                     {
-                        if (_document.Resolve(state) is PdfStream one) work += Appearance(one, annotation, resources);
-                        if (work > MaxPageWork) throw TooMuch();
+                        var activeKey = _document.AsNameOrString(annotation.Get("AS"));
+                        if (activeKey != null && states.TryGetValue(activeKey, out var activeVal) && _document.Resolve(activeVal) is PdfStream activeStream)
+                        {
+                            work += Appearance(activeStream, annotation, resources);
+                            if (work > MaxPageWork) throw TooMuch();
+                        }
+                        var checkedStates = 0;
+                        foreach (var kv in states)
+                        {
+                            if (kv.Key == activeKey) continue;
+                            if (++checkedStates > 256) throw TooMuch();
+                            if (_document.Resolve(kv.Value) is PdfStream one) work += Appearance(one, annotation, resources);
+                            if (work > MaxPageWork) throw TooMuch();
+                        }
                     }
+                }
+                else
+                {
+                    // PDFium synthesises an appearance for annotations without /AP (e.g. Squiggly/Ink/Polygon)
+                    work += SyntheticAnnotationWork(annotation);
                 }
                 if (work > MaxPageWork) throw TooMuch();
             }
         }
 
+        private long SyntheticAnnotationWork(Dict annotation)
+        {
+            long cost = 100;
+            var subtype = _document.AsNameOrString(annotation.Get("Subtype"));
+            if (_document.Resolve(annotation.Get("QuadPoints")) is List<object?> quads)
+            {
+                cost += (long)quads.Count * 10;
+                if (subtype == "Squiggly")
+                {
+                    for (var i = 0; i + 7 < quads.Count; i += 8)
+                    {
+                        double minX = double.PositiveInfinity, maxX = double.NegativeInfinity, minY = double.PositiveInfinity, maxY = double.NegativeInfinity;
+                        for (var k = 0; k < 8; k += 2)
+                        {
+                            var qx = _document.AsNumber(quads[i + k]) ?? 0;
+                            var qy = _document.AsNumber(quads[i + k + 1]) ?? 0;
+                            if (qx < minX) minX = qx;
+                            if (qx > maxX) maxX = qx;
+                            if (qy < minY) minY = qy;
+                            if (qy > maxY) maxY = qy;
+                        }
+                        var span = Math.Max(0, maxX - minX);
+                        var height = Math.Max(1, maxY - minY);
+                        // Squiggly generates ~span / (height * 0.25) wave segments; huge quads stall PDFium
+                        var waves = span / Math.Max(0.25, height * 0.25);
+                        if (!double.IsFinite(waves) || waves > MaxPageWork || span > 1e5) return MaxPageWork + 1;
+                        cost += (long)Math.Ceiling(waves * 10);
+                        if (cost > MaxPageWork) return cost;
+                    }
+                }
+            }
+            if (_document.Resolve(annotation.Get("InkList")) is List<object?> ink)
+            {
+                foreach (var stroke in ink)
+                {
+                    if (_document.Resolve(stroke) is List<object?> pts) cost += (long)pts.Count * 10;
+                    if (cost > MaxPageWork) return cost;
+                }
+            }
+            if (_document.Resolve(annotation.Get("Vertices")) is List<object?> verts) cost += (long)verts.Count * 10;
+            return cost;
+        }
+
         private long Appearance(PdfStream stream, Dict annotation, Dict? resources)
         {
-            // the appearance is fitted into the rectangle of the annotation
-            var scale = 1.0;
+            // the appearance is fitted into the rectangle of the annotation: min scale bounds tiling, max scale bounds area
+            double minScale = 1.0, maxScale = 1.0;
             if (Box(annotation.Get("Rect")) is { } rectangle && Box(stream.Dict.Get("BBox")) is { } box)
             {
-                var stretch = Math.Max(MatrixOf(stream.Dict.Get("Matrix")).Stretch, 1e-300);
-                scale = Math.Min(rectangle.Width / (box.Width * stretch), rectangle.Height / (box.Height * stretch));
+                var mat = MatrixOf(stream.Dict.Get("Matrix"));
+                var stretch = Math.Max(mat.Stretch, 1e-300);
+                var shrink = Math.Max(mat.Shrink, 1e-300);
+                var sxMin = rectangle.Width / (box.Width * stretch);
+                var syMin = rectangle.Height / (box.Height * stretch);
+                var sxMax = rectangle.Width / (box.Width * shrink);
+                var syMax = rectangle.Height / (box.Height * shrink);
+                minScale = Math.Min(sxMin, syMin);
+                maxScale = Math.Max(sxMax, syMax);
+                if (!double.IsFinite(maxScale)) maxScale = 1e6;
             }
-            return Stream(stream, resources, scale, Math.Max(scale, 1e-300)).Work;
+            return Stream(stream, resources, minScale, Math.Max(maxScale, 1e-300)).Work;
         }
 
         private (double Width, double Height)? Box(object? value)
         {
-            if (_document.Resolve(value) is not List<object?> { Count: >= 4 } box) return null;
+            if (_document.Resolve(value) is not List<object?> { Count: 4 } box) return null;
             var width = Math.Abs((_document.AsNumber(box[2]) ?? 0) - (_document.AsNumber(box[0]) ?? 0));
             var height = Math.Abs((_document.AsNumber(box[3]) ?? 0) - (_document.AsNumber(box[1]) ?? 0));
             return width > 0 && height > 0 ? (width, height) : null;
@@ -1892,7 +2286,7 @@ internal static class PdfPreflight
 
         private Matrix MatrixOf(object? value, double unit = 1)
         {
-            if (_document.Resolve(value) is not List<object?> { Count: >= 4 } m) return new Matrix(unit, 0, 0, unit);
+            if (_document.Resolve(value) is not List<object?> { Count: 6 } m) return new Matrix(unit, 0, 0, unit);
             return new Matrix(_document.AsNumber(m[0]) ?? 0, _document.AsNumber(m[1]) ?? 0, _document.AsNumber(m[2]) ?? 0, _document.AsNumber(m[3]) ?? 0);
         }
 
@@ -1902,6 +2296,9 @@ internal static class PdfPreflight
         private Cost Stream(PdfStream stream, Dict? parent, double scale, double stretch)
         {
             if (!_visiting.Add(stream)) throw Cycle();
+            var hasGroup = _document.AsDict(stream.Dict.Get("Group")) != null;
+            if (hasGroup && ++_groupDepth > MaxTransparencyGroups)
+                throw new ResourceLimitExceededException("The PDF nests transparency groups too deeply.");
             try
             {
                 if (_visiting.Count > MaxNesting) throw new ResourceLimitExceededException("The PDF nests content streams too deeply.");
@@ -1918,23 +2315,29 @@ internal static class PdfPreflight
                 try
                 {
                     var content = new Content(this, data.Array!, data.Offset, data.Offset + data.Count, resources, scale, stretch);
-                    result = new Cost(1 + content.Run(), content.Tiling, scale, stretch);
+                    // charge stream byte length so a 64 MB stream of spaces cannot be re-entered thousands of times
+                    var byteCost = data.Count >> 4;
+                    var memoScale = scale > 0 ? scale : double.PositiveInfinity;
+                    result = new Cost(1 + byteCost + content.Run(), content.Tiling, memoScale, stretch);
                 }
                 finally { _live -= data.Count; }
-                _memo[key] = result;
+                if (scale > 0) _memo[key] = result;
                 return result;
             }
-            finally { _visiting.Remove(stream); }
+            finally
+            {
+                if (hasGroup) _groupDepth--;
+                _visiting.Remove(stream);
+            }
         }
 
         /// <summary>
         /// Work of one glyph of a font: the longest glyph procedure of a Type 3 font, nothing for any other font.
-        /// The procedures draw with the font's resources; without, PDFium gives them the page's and the reference
-        /// model the caller's, so they are measured with both.
+        /// The procedures draw with the font's resources; without, PDFium gives them the page's (and caches the first use).
         /// </summary>
         private Cost Glyph(Dict font, Dict? caller, double scale, double stretch)
         {
-            if (_document.AsName(font.Get("Subtype")) != "Type3") return default;
+            if (_document.AsNameOrString(font.Get("Subtype")) != "Type3") return default;
             if (!_visiting.Add(font)) throw new ResourceLimitExceededException("The PDF contains a font whose glyphs draw themselves.");
             try
             {
@@ -1942,10 +2345,15 @@ internal static class PdfPreflight
                 Guard.Deeper();
                 var own = _document.AsDict(font.Get("Resources"));
                 var key = new Measured(font, own ?? caller);
-                var fontMatrix = MatrixOf(font.Get("FontMatrix"), 0.001);
+                // PDFium defaults missing /FontMatrix on Type 3 fonts to identity (1.0), not 0.001
+                var fontMatrix = MatrixOf(font.Get("FontMatrix"), 1.0);
                 scale *= fontMatrix.Shrink;
                 stretch *= fontMatrix.Stretch;
-                if (_memo.TryGetValue(key, out var known) && known.Holds(scale, stretch)) return known;
+                if (_memo.TryGetValue(key, out var known) && known.Holds(scale, stretch))
+                {
+                    var bestKnown = _maxType3Glyph.TryGetValue(font, out var prevMax) ? Math.Max(known.Work, prevMax) : known.Work;
+                    return new Cost(bestKnown, known.Tiling, known.Scale, known.Stretch);
+                }
                 long longest = 0;
                 var tiling = false;
                 if (_document.AsDict(font.Get("CharProcs")) is { } procedures)
@@ -1964,30 +2372,97 @@ internal static class PdfPreflight
                         tiling |= glyph.Tiling;
                     }
                 }
-                return _memo[key] = new Cost(longest, tiling, scale, stretch);
+                if (_maxType3Glyph.TryGetValue(font, out var maxSeen) && maxSeen > longest) longest = maxSeen;
+                _maxType3Glyph[font] = longest;
+                var memoScale = scale > 0 ? scale : double.PositiveInfinity;
+                var res = new Cost(longest, tiling, memoScale, stretch);
+                if (scale > 0) _memo[key] = res;
+                return res;
             }
             finally { _visiting.Remove(font); }
         }
 
-        /// <summary>
-        /// Refuses a tiling pattern that PDFium would repeat too often. PDFium walks every cell of the pattern that
-        /// touches the painted area, in a loop that cannot be interrupted: a step of 0.0001 over a 200 x 200 area is
-        /// 4 000 000 000 000 cells. The painted area is not known here, so the whole page stands for it.
-        /// </summary>
-        private void Tiling(Dict pattern, double scale)
+        /// <summary>Computes tiling pattern cell counts and enforces per-page cumulative limits.</summary>
+        private (double Cells, double Drawn) Tiling(Dict pattern, double scale)
         {
             var stepX = Math.Abs(_document.AsNumber(pattern.Get("XStep")) ?? 0);
             var stepY = Math.Abs(_document.AsNumber(pattern.Get("YStep")) ?? 0);
             // no step, or a matrix that flattens everything: PDFium draws nothing (measured)
-            if (!(stepX > 0) || !(stepY > 0) || !(scale > 0) || double.IsInfinity(scale)) return;
+            if (!(stepX > 0) || !(stepY > 0) || !(scale > 0) || double.IsInfinity(scale)) return (0, 0);
             var (boxWidth, boxHeight) = Box(pattern.Get("BBox")) ?? (0, 0);
             var across = (_pageWidth / scale + boxWidth) / stepX + 1;
             var down = (_pageHeight / scale + boxHeight) / stepY + 1;
-            // cells larger than the painted area are not copied but drawn one by one, far slower: as many as overlap
-            // one place times the cells along the other side
+            var cells = across * down;
+            // cells larger than the painted area are not copied but drawn one by one, far slower
             var drawn = Math.Max((2 * boxWidth / stepX + 1) * down, across * (2 * boxHeight / stepY + 1));
-            if (!(across * down <= MaxPatternCells) || !(drawn <= MaxDrawnPatternCells))
+            ChargePatternCells(cells, drawn);
+            return (cells, drawn);
+        }
+
+        private void ChargePatternCells(double cells, double drawn)
+        {
+            if (cells <= 0 && drawn <= 0) return;
+            _pagePatternCells += cells;
+            _pageDrawnPatternCells += drawn;
+            if (!(_pagePatternCells <= MaxPatternCells) || !(_pageDrawnPatternCells <= MaxDrawnPatternCells))
                 throw new ResourceLimitExceededException("The PDF page repeats a pattern too many times.");
+        }
+
+        private long FunctionCost(object? value, int depth = 0)
+        {
+            if (value == null || depth > 8) return 0;
+            var resolved = _document.Resolve(value);
+            if (resolved is PdfStream fnStream)
+            {
+                var data = _document.Content(fnStream);
+                return 1 + (data.Count >> 2);
+            }
+            if (resolved is Dict fnDict)
+            {
+                long cost = 1;
+                if (_document.Resolve(fnDict.Get("Functions")) is List<object?> list)
+                {
+                    foreach (var sub in list.Take(64))
+                    {
+                        cost += FunctionCost(sub, depth + 1);
+                        if (cost > MaxPageWork) return cost;
+                    }
+                }
+                return cost;
+            }
+            return 0;
+        }
+
+        private long ColorSpaceCost(object? value, int depth = 0)
+        {
+            if (value == null || depth > 4) return 0;
+            if (_document.Resolve(value) is not List<object?> { Count: >= 2 } cs) return 0;
+            var kind = _document.AsNameOrString(cs[0]);
+            if (kind is "Separation" or "DeviceN" && cs.Count >= 4)
+            {
+                var tint = FunctionCost(cs[3]);
+                var alt = ColorSpaceCost(cs[2], depth + 1);
+                return tint + alt;
+            }
+            if (kind == "Indexed") return ColorSpaceCost(cs[1], depth + 1);
+            return 0;
+        }
+
+        private long ShadingCost(object? value)
+        {
+            var resolved = _document.Resolve(value);
+            var dict = resolved switch { Dict d => d, PdfStream s => s.Dict, _ => null };
+            if (dict == null) return PaintWorkPerPage;
+            long cost = PaintWorkPerPage;
+            var type = (int)(_document.AsNumber(dict.Get("ShadingType")) ?? 0);
+            if (resolved is PdfStream mesh && type is >= 4 and <= 7)
+            {
+                var data = _document.Content(mesh);
+                cost = Math.Max(cost, (long)data.Count * 10);
+            }
+            cost += FunctionCost(dict.Get("Function"));
+            cost += ColorSpaceCost(dict.Get("ColorSpace"));
+            return cost;
         }
 
         /// <summary>
@@ -2017,23 +2492,43 @@ internal static class PdfPreflight
         /// <param name="stretch">How much larger, at most (it paints more of the page).</param>
         private sealed class Content(Scan scan, byte[] data, int start, int end, Dict? resources, double scale, double stretch)
         {
+            private readonly struct GState(
+                Matrix ctm, double lineWidth, bool dashed, double dashPeriod,
+                object? fontValue, long glyph, double fontSize,
+                long fillPatWork, double fillPatCells, double fillPatDrawn,
+                long strokePatWork, double strokePatCells, double strokePatDrawn,
+                long sMaskWork, long clipOps, long fillColorCost, long strokeColorCost)
+            {
+                public readonly Matrix Ctm = ctm;
+                public readonly double LineWidth = lineWidth, DashPeriod = dashPeriod, FontSize = fontSize;
+                public readonly bool Dashed = dashed;
+                public readonly object? FontValue = fontValue;
+                public readonly long Glyph = glyph, FillPatWork = fillPatWork, StrokePatWork = strokePatWork;
+                public readonly double FillPatCells = fillPatCells, FillPatDrawn = fillPatDrawn;
+                public readonly double StrokePatCells = strokePatCells, StrokePatDrawn = strokePatDrawn;
+                public readonly long SMaskWork = sMaskWork, ClipOps = clipOps, FillColorCost = fillColorCost, StrokeColorCost = strokeColorCost;
+            }
+
             private readonly Document _document = scan._document;
             private long _work;
             public bool Tiling;
 
-            // the graphics state that matters: how large things are drawn, and what one glyph of the font costs
+            // the graphics state that matters: transform, stroke, font, active patterns, soft mask, clips, tint cost
             private Matrix _ctm = Matrix.Identity;
-            private List<Matrix>? _saved;
+            private List<GState>? _saved;
             private long _glyph;
-            private double _fontSize = 1, _textMatrix = 1, _stretch = 1;
+            private double _fontSize = 1, _textMatrix = 1, _stretch = 1, _stretchLargest = 1;
+            private double _lineWidth = 1, _dashPeriod = 1;
+            private bool _dashed;
+            private long _fillPatWork, _strokePatWork, _sMaskWork, _clipOps, _pathOps, _fillColorCost, _strokeColorCost;
+            private double _fillPatCells, _fillPatDrawn, _strokePatCells, _strokePatDrawn;
             private List<Dict>? _tilingFonts;
 
             // after the first inline image
             private bool _uncertain;
             private double _smallest = 1;
 
-            // painted area: the transform kept apart from the one above, through every q and Q even after an inline
-            // image (an estimate then, not a bound), and the box of the path being built
+            // painted area: the transform kept apart from the one above, and the box of the path being built
             private Matrix _area = Matrix.Identity;
             private List<Matrix>? _areaSaved;
             private double _left = double.PositiveInfinity, _top = double.PositiveInfinity, _right = double.NegativeInfinity, _bottom = double.NegativeInfinity;
@@ -2058,13 +2553,57 @@ internal static class PdfPreflight
                 if (y > _bottom) _bottom = y;
             }
 
-            /// <summary>Painting the path built so far, then starting a new one.</summary>
-            private long PaintPath()
+            private long PaintExtras(bool fill, bool stroke)
             {
-                var units = _right >= _left && _bottom >= _top ? (_right - _left) * (_bottom - _top) : 0;
+                long extra = _clipOps + _sMaskWork;
+                if (fill && (_fillPatWork > 0 || _fillPatCells > 0))
+                {
+                    scan.ChargePatternCells(_fillPatCells, _fillPatDrawn);
+                    extra += _fillPatWork;
+                }
+                if (stroke && (_strokePatWork > 0 || _strokePatCells > 0))
+                {
+                    scan.ChargePatternCells(_strokePatCells, _strokePatDrawn);
+                    extra += _strokePatWork;
+                }
+                return extra;
+            }
+
+            /// <summary>Painting the path built so far, then starting a new one.</summary>
+            private long PaintPath(bool fill, bool stroke)
+            {
+                long cost = 0;
+                if (_right >= _left && _bottom >= _top)
+                {
+                    var w = _right - _left;
+                    var h = _bottom - _top;
+                    if (fill) cost += Paint(w * h);
+                    if (stroke)
+                    {
+                        var lw = double.IsFinite(_lineWidth) ? Math.Min(Math.Abs(_lineWidth), 1e6) : 1e6;
+                        var expanded = (w + lw) * (h + lw);
+                        cost += Paint(expanded);
+                        if (_dashed)
+                        {
+                            var perim = (2 * (w + h)) * stretch * _area.Stretch;
+                            var period = Math.Max(_dashPeriod * stretch * _area.Stretch, 0.01);
+                            var dashes = perim / period;
+                            if (!double.IsFinite(dashes) || dashes > MaxPageWork) cost = MaxPageWork + 1;
+                            else cost += (long)dashes;
+                        }
+                    }
+                }
                 _left = _top = double.PositiveInfinity;
                 _right = _bottom = double.NegativeInfinity;
-                return units > 0 ? Paint(units) : 0;
+                _pathOps = 0;
+                return cost + PaintExtras(fill, stroke);
+            }
+
+            private void ClearPath()
+            {
+                _left = _top = double.PositiveInfinity;
+                _right = _bottom = double.NegativeInfinity;
+                _pathOps = 0;
             }
             private Queue<int>? _starts;
             private BitArray? _reached;
@@ -2098,11 +2637,17 @@ internal static class PdfPreflight
                 return int.MaxValue;
             }
 
+            private double NumArg(Span<int> numberAt, int numbers, int backFromEnd) =>
+                backFromEnd <= numbers ? Number(data, numberAt[(numbers - backFromEnd) & 7], end) : 0;
+
             /// <summary>Reads operators from a position on; returns where it stopped.</summary>
             private int Pass(int position, bool first)
             {
-                int nameStart = -1, nameEnd = 0, numbers = 0;
+                int nameStart = -1, nameEnd = 0, numbers = 0, arrayDepth = 0, arrayNumbers = 0;
+                double arrayNumberSum = 0;
                 long textBytes = 0;
+                string? stringOperand = null;
+                List<byte>? stringBuf = null;
                 Span<int> numberAt = stackalloc int[8];
                 var image = false;
                 // whether this pass changed the state kept at its worst: what was read before it is then read again
@@ -2125,7 +2670,7 @@ internal static class PdfPreflight
                             if (_reached[position - _reachedFrom])
                             {
                                 // in step with an earlier pass, and nothing in hand that the next operator would take
-                                if (!first && !changed && !image && nameStart < 0 && numbers == 0 && textBytes == 0) return position;
+                                if (!first && !changed && !image && nameStart < 0 && stringOperand == null && numbers == 0 && textBytes == 0) return position;
                             }
                             else _reached[position - _reachedFrom] = true;
                         }
@@ -2143,18 +2688,37 @@ internal static class PdfPreflight
                                 nameStart = ++position;
                                 while (position < end && Class[data[position]] == Regular) position++;
                                 nameEnd = position;
+                                stringOperand = null;
+                                if (arrayDepth > 0) textBytes += nameEnd - nameStart;
                                 break;
                             case (byte)'(':
-                                textBytes += SkipLiteral(data, ref position, end);
+                                stringBuf ??= [];
+                                stringBuf.Clear();
+                                var litLen = SkipLiteral(data, ref position, end, stringBuf, maxInto: 255);
+                                textBytes += litLen;
+                                stringOperand = litLen is > 0 and <= 254 ? System.Text.Encoding.Latin1.GetString(stringBuf.ToArray()) : null;
                                 break;
                             case (byte)'<' when position + 1 < end && data[position + 1] == '<':
                                 position += 2;
                                 break;
                             case (byte)'<':
-                                textBytes += SkipHex(data, ref position, end);
+                                stringBuf ??= [];
+                                stringBuf.Clear();
+                                var hexLen = SkipHex(data, ref position, end, stringBuf, maxInto: 255);
+                                textBytes += hexLen;
+                                stringOperand = hexLen is > 0 and <= 254 ? System.Text.Encoding.Latin1.GetString(stringBuf.ToArray()) : null;
                                 break;
                             case (byte)'>' when position + 1 < end && data[position + 1] == '>':
                                 position += 2;
+                                break;
+                            case (byte)'[':
+                                if (arrayDepth == 0) { arrayNumbers = 0; arrayNumberSum = 0; }
+                                arrayDepth++;
+                                position++;
+                                break;
+                            case (byte)']':
+                                if (arrayDepth > 0) arrayDepth--;
+                                position++;
                                 break;
                             default:
                                 position++;
@@ -2168,8 +2732,22 @@ internal static class PdfPreflight
                     if (numeric)
                     {
                         numberAt[numbers++ & 7] = word;
+                        if (arrayDepth > 0)
+                        {
+                            arrayNumbers++;
+                            arrayNumberSum += Math.Abs(Number(data, word, position));
+                        }
                         continue;
                     }
+                    var wordSpan = data.AsSpan(word, position - word);
+                    if (arrayDepth > 0)
+                    {
+                        textBytes += wordSpan.Length;
+                        continue;
+                    }
+                    // boolean/null keywords are operands (e.g. "/IM true" in an inline image), not operators
+                    if (wordSpan.SequenceEqual("true"u8) || wordSpan.SequenceEqual("false"u8) || wordSpan.SequenceEqual("null"u8))
+                        continue;
 
                     // an operator
                     if ((++scan._scanned & 255) == 0) Guard.Check();
@@ -2179,82 +2757,152 @@ internal static class PdfPreflight
                     image = false;
                     var length = position - word;
                     var second = length > 1 ? data[word + 1] : (byte)0;
+                    string? OperandName() => nameStart >= 0 ? NameText(data, nameStart, nameEnd) : stringOperand;
+
                     // the painted area, before the operators that matter for the rest
                     switch (b)
                     {
-                        case (byte)'r' when length == 2 && second == 'e' && numbers >= 4:
+                        case (byte)'r' when length == 2 && second == 'e':
                             {
-                                double x = Number(data, numberAt[(numbers - 4) & 7], end), y = Number(data, numberAt[(numbers - 3) & 7], end);
-                                double w = Number(data, numberAt[(numbers - 2) & 7], end), h = Number(data, numberAt[(numbers - 1) & 7], end);
+                                double x = NumArg(numberAt, numbers, 4), y = NumArg(numberAt, numbers, 3);
+                                double w = NumArg(numberAt, numbers, 2), h = NumArg(numberAt, numbers, 1);
                                 Extend(x, y);
                                 Extend(x + w, y + h);
+                                _pathOps += 4;
                                 break;
                             }
-                        case (byte)'m' or (byte)'l' when length == 1 && numbers >= 2:
-                        case (byte)'v' or (byte)'y' when length == 1 && numbers >= 4:
-                        case (byte)'c' when length == 1 && numbers >= 6:
+                        case (byte)'m' or (byte)'l' when length == 1:
+                        case (byte)'v' or (byte)'y' when length == 1:
+                        case (byte)'c' when length == 1:
                             {
                                 var points = b == (byte)'c' ? 3 : b is (byte)'v' or (byte)'y' ? 2 : 1;
                                 for (var i = points; i >= 1; i--)
-                                    Extend(Number(data, numberAt[(numbers - 2 * i) & 7], end), Number(data, numberAt[(numbers - 2 * i + 1) & 7], end));
+                                    Extend(NumArg(numberAt, numbers, 2 * i), NumArg(numberAt, numbers, 2 * i - 1));
+                                _pathOps += points;
                                 break;
                             }
-                        case (byte)'f' or (byte)'F' or (byte)'S' or (byte)'s' or (byte)'B' or (byte)'b' when length == 1 || (length == 2 && second == '*' && b != (byte)'F' && b != (byte)'S' && b != (byte)'s'):
-                            nested += PaintPath();
+                        case (byte)'W' when length == 1 || (length == 2 && second == '*'):
+                            _clipOps = Math.Min(MaxPageWork, _clipOps + Math.Max(1, _pathOps));
+                            break;
+                        case (byte)'w' when length == 1:
+                            _lineWidth = NumArg(numberAt, numbers, 1);
+                            break;
+                        case (byte)'d' when length == 1:
+                            _dashed = arrayNumbers > 0 && arrayNumberSum > 0;
+                            _dashPeriod = arrayNumberSum > 0 ? arrayNumberSum : 1;
+                            break;
+                        case (byte)'f' or (byte)'F' when length == 1 || (length == 2 && second == '*' && b == (byte)'f'):
+                            nested += PaintPath(fill: true, stroke: false);
+                            break;
+                        case (byte)'S' or (byte)'s' when length == 1:
+                            nested += PaintPath(fill: false, stroke: true);
+                            break;
+                        case (byte)'B' or (byte)'b' when length == 1 || (length == 2 && second == '*'):
+                            nested += PaintPath(fill: true, stroke: true);
                             break;
                         case (byte)'n' when length == 1:
-                            PaintPath();
+                            ClearPath();
                             break;
                         case (byte)'s' when length == 2 && second == 'h':
-                            nested += PaintWorkPerPage;   // a shading fills what is clipped, the page at most
-                            break;
-                        case (byte)'c' when length == 2 && second == 'm' && numbers >= 6:
-                            _area = Operands(numberAt, numbers).Then(_area);
-                            break;
+                            {
+                                var shName = OperandName();
+                                nested += (shName != null ? scan.ShadingCost(scan.Find(resources, "Shading", shName)) : PaintWorkPerPage) + PaintExtras(fill: false, stroke: false);
+                                break;
+                            }
+                        case (byte)'c' when length == 2 && second == 'm':
+                            {
+                                var nextArea = Operands(numberAt, numbers).Then(_area);
+                                if (!_uncertain || nextArea.Stretch >= _area.Stretch) _area = nextArea;
+                                break;
+                            }
                         case (byte)'q' when length == 1:
                             _areaSaved ??= [];
                             if (_areaSaved.Count < 65536) _areaSaved.Add(_area);
                             break;
                         case (byte)'Q' when length == 1 && _areaSaved is { Count: > 0 }:
-                            _area = _areaSaved[_areaSaved.Count - 1];
-                            _areaSaved.RemoveAt(_areaSaved.Count - 1);
-                            break;
-                        case (byte)'T' when length == 2 && second == 'm' && numbers >= 6:
+                            {
+                                var restored = _areaSaved[_areaSaved.Count - 1];
+                                _areaSaved.RemoveAt(_areaSaved.Count - 1);
+                                if (!_uncertain || restored.Stretch >= _area.Stretch) _area = restored;
+                                break;
+                            }
+                        case (byte)'T' when length == 2 && second == 'm':
                             _textLargest = Math.Max(_textLargest, Math.Min(Operands(numberAt, numbers).Stretch, 1e6));
                             break;
                         case (byte)'E' when length == 2 && second == 'I' && wasImage:
                         case (byte)'I' when length == 2 && second == 'D' && wasImage:
                             break;
                     }
-                    if (b == (byte)'I' && length == 2 && second == 'D' && wasImage) nested += Paint(1);   // an inline image fills the unit square
+                    if (b == (byte)'I' && length == 2 && second == 'D' && wasImage) nested += Paint(1) + PaintExtras(fill: false, stroke: false);   // an inline image fills the unit square
 
                     switch (b)
                     {
-                        case (byte)'D' when length == 2 && second == 'o' && nameStart >= 0:
-                            nested = XObject(NameText(data, nameStart, nameEnd));
+                        case (byte)'D' when length == 2 && second == 'o':
+                            if (OperandName() is { } xName) nested += XObject(xName);
                             break;
-                        case (byte)'s' when length == 3 && second == 'c' && data[word + 2] == 'n' && nameStart >= 0:
-                        case (byte)'S' when length == 3 && second == 'C' && data[word + 2] == 'N' && nameStart >= 0:
-                            nested = Pattern(NameText(data, nameStart, nameEnd));
+                        case (byte)'c' when length == 2 && second == 's':
+                            {
+                                var csName = OperandName();
+                                if (csName != "Pattern") { _fillPatWork = 0; _fillPatCells = _fillPatDrawn = 0; }
+                                _fillColorCost = csName != null ? scan.ColorSpaceCost(scan.Find(resources, "ColorSpace", csName)) : 0;
+                                break;
+                            }
+                        case (byte)'C' when length == 2 && second == 'S':
+                            {
+                                var csName = OperandName();
+                                if (csName != "Pattern") { _strokePatWork = 0; _strokePatCells = _strokePatDrawn = 0; }
+                                _strokeColorCost = csName != null ? scan.ColorSpaceCost(scan.Find(resources, "ColorSpace", csName)) : 0;
+                                break;
+                            }
+                        case (byte)'g' when length == 1:
+                        case (byte)'r' when length == 2 && second == 'g':
+                        case (byte)'k' when length == 1:
+                            _fillPatWork = 0; _fillPatCells = _fillPatDrawn = 0; _fillColorCost = 0;
                             break;
-                        case (byte)'g' when length == 2 && second == 's' && nameStart >= 0:
-                            nested = GraphicsState(NameText(data, nameStart, nameEnd), ref changed);
+                        case (byte)'G' when length == 1:
+                        case (byte)'R' when length == 2 && second == 'G':
+                        case (byte)'K' when length == 1:
+                            _strokePatWork = 0; _strokePatCells = _strokePatDrawn = 0; _strokeColorCost = 0;
+                            break;
+                        case (byte)'s' when length == 2 && second == 'c':
+                            nested += _fillColorCost;
+                            break;
+                        case (byte)'S' when length == 2 && second == 'C':
+                            nested += _strokeColorCost;
+                            break;
+                        case (byte)'s' when length == 3 && second == 'c' && data[word + 2] == 'n':
+                            nested += _fillColorCost;
+                            if (OperandName() is { } fillPat) nested += Pattern(fillPat, stroking: false);
+                            break;
+                        case (byte)'S' when length == 3 && second == 'C' && data[word + 2] == 'N':
+                            nested += _strokeColorCost;
+                            if (OperandName() is { } strokePat) nested += Pattern(strokePat, stroking: true);
+                            break;
+                        case (byte)'g' when length == 2 && second == 's':
+                            if (OperandName() is { } gsName) nested += GraphicsState(gsName, ref changed);
                             break;
                         case (byte)'T' when length == 2 && second == 'f':
                             Size(numbers > 0 ? Math.Abs(Number(data, numberAt[(numbers - 1) & 7], end)) : 0, ref changed);
-                            if (nameStart >= 0) Font(scan.Find(resources, "Font", NameText(data, nameStart, nameEnd)), ref changed);
+                            if (OperandName() is { } fontName) Font(scan.Find(resources, "Font", fontName), ref changed);
                             break;
                         case (byte)'T' when length == 2 && second is (byte)'j' or (byte)'J':
                         case (byte)'\'' or (byte)'"' when length == 1:
-                            nested = Text(textBytes, ref changed);
-                            break;
-                        case (byte)'T' when length == 2 && second == 'm' && numbers >= 6:
+                            {
+                                var effectiveBytes = textBytes > 0 ? textBytes : (nameStart >= 0 ? nameEnd - nameStart : 0);
+                                nested += Text(effectiveBytes, ref changed);
+                                break;
+                            }
+                        case (byte)'T' when length == 2 && second == 'm':
                             Lower(ref _textMatrix, Operands(numberAt, numbers).Shrink, ref changed);
                             break;
                         case (byte)'T' when length == 2 && second == 'z' && numbers >= 1:
-                            Lower(ref _stretch, Math.Abs(Number(data, numberAt[(numbers - 1) & 7], end)) / 100, ref changed);
-                            break;
-                        case (byte)'c' when length == 2 && second == 'm' && numbers >= 6:
+                            {
+                                var tz = Math.Abs(Number(data, numberAt[(numbers - 1) & 7], end)) / 100;
+                                Lower(ref _stretch, tz, ref changed);
+                                if (double.IsFinite(tz) && tz > _stretchLargest) _stretchLargest = Math.Min(tz, 1e6);
+                                break;
+                            }
+                        case (byte)'c' when length == 2 && second == 'm':
                             var matrix = Operands(numberAt, numbers);
                             if (!_uncertain) _ctm = matrix.Then(_ctm);
                             else if (matrix.Shrink is > 0 and < 1)
@@ -2267,18 +2915,39 @@ internal static class PdfPreflight
                         case (byte)'q' when length == 1 && !_uncertain:
                             _saved ??= [];
                             if (_saved.Count >= 65536) throw new ResourceLimitExceededException("The PDF page saves its graphics state too many times.");
-                            _saved.Add(_ctm);
+                            _saved.Add(new GState(_ctm, _lineWidth, _dashed, _dashPeriod, _fontValue, _glyph, _fontSize,
+                                _fillPatWork, _fillPatCells, _fillPatDrawn, _strokePatWork, _strokePatCells, _strokePatDrawn,
+                                _sMaskWork, _clipOps, _fillColorCost, _strokeColorCost));
                             break;
                         case (byte)'Q' when length == 1 && !_uncertain && _saved is { Count: > 0 }:
-                            _ctm = _saved[_saved.Count - 1];
-                            _saved.RemoveAt(_saved.Count - 1);
-                            break;
+                            {
+                                var st = _saved[_saved.Count - 1];
+                                _saved.RemoveAt(_saved.Count - 1);
+                                _ctm = st.Ctm;
+                                _lineWidth = st.LineWidth;
+                                _dashed = st.Dashed;
+                                _dashPeriod = st.DashPeriod;
+                                _fontValue = st.FontValue;
+                                _glyph = st.Glyph;
+                                _fontSize = st.FontSize;
+                                _fillPatWork = st.FillPatWork;
+                                _fillPatCells = st.FillPatCells;
+                                _fillPatDrawn = st.FillPatDrawn;
+                                _strokePatWork = st.StrokePatWork;
+                                _strokePatCells = st.StrokePatCells;
+                                _strokePatDrawn = st.StrokePatDrawn;
+                                _sMaskWork = st.SMaskWork;
+                                _clipOps = st.ClipOps;
+                                _fillColorCost = st.FillColorCost;
+                                _strokeColorCost = st.StrokeColorCost;
+                                break;
+                            }
                         case (byte)'B' when length == 2 && second == 'I':
                             image = true;
                             if (_uncertain) break;
                             // from here on PDFium may be anywhere further on
                             _smallest = double.PositiveInfinity;
-                            foreach (var state in (_saved ?? []).Append(_ctm))
+                            foreach (var state in (_saved ?? []).Select(s => s.Ctm).Append(_ctm))
                             {
                                 if (state.Shrink is > 0 and var shrink && shrink < _smallest) _smallest = shrink;
                             }
@@ -2297,8 +2966,11 @@ internal static class PdfPreflight
                     _work += 1 + nested;
                     if (_work > MaxPageWork || nested > MaxPageWork) throw TooMuch();
                     nameStart = -1;
+                    stringOperand = null;
                     textBytes = 0;
                     numbers = 0;
+                    arrayNumbers = 0;
+                    arrayNumberSum = 0;
                 }
             }
 
@@ -2318,10 +2990,10 @@ internal static class PdfPreflight
                 }
             }
 
-            /// <summary>The matrix that the last six numbers before an operator are.</summary>
+            /// <summary>The matrix that the last six numbers before an operator are (missing leading operands default to 0).</summary>
             private Matrix Operands(Span<int> numberAt, int numbers) => new(
-                Number(data, numberAt[(numbers - 6) & 7], end), Number(data, numberAt[(numbers - 5) & 7], end),
-                Number(data, numberAt[(numbers - 4) & 7], end), Number(data, numberAt[(numbers - 3) & 7], end));
+                NumArg(numberAt, numbers, 6), NumArg(numberAt, numbers, 5),
+                NumArg(numberAt, numbers, 4), NumArg(numberAt, numbers, 3));
 
             /// <summary>Keeps the smallest factor seen; text drawn at no size at all draws nothing.</summary>
             private static void Lower(ref double factor, double value, ref bool changed)
@@ -2338,44 +3010,91 @@ internal static class PdfPreflight
                 else Lower(ref _fontSize, size, ref changed);
             }
 
+            private long ImagePixelCost(Dict imageDict)
+            {
+                var w = _document.AsNumber(imageDict.Get("Width")) ?? 0;
+                var h = _document.AsNumber(imageDict.Get("Height")) ?? 0;
+                long cost = w > 0 && h > 0 ? (long)Math.Min(w * h / 1000.0, MaxPageWork + 1) : 0;
+                if (_document.AsDict(imageDict.Get("SMask")) is { } smask)
+                {
+                    var sw = _document.AsNumber(smask.Get("Width")) ?? 0;
+                    var sh = _document.AsNumber(smask.Get("Height")) ?? 0;
+                    if (sw > 0 && sh > 0) cost += (long)Math.Min(sw * sh / 1000.0, MaxPageWork + 1);
+                }
+                return cost;
+            }
+
             private long XObject(string name)
             {
                 if (scan.Find(resources, "XObject", name) is not PdfStream form) return 0;
-                var subtype = _document.AsName(form.Dict.Get("Subtype"));
-                if (subtype == "Image") return Paint(1);
+                var subtype = _document.AsNameOrString(form.Dict.Get("Subtype"));
+                if (subtype == "Image") return Math.Max(Paint(1), ImagePixelCost(form.Dict)) + PaintExtras(fill: false, stroke: false);
                 if (subtype != "Form") return 0;
                 var matrix = scan.MatrixOf(form.Dict.Get("Matrix"));
                 var measure = scan.Stream(form, resources, scale * Shrink * matrix.Shrink, stretch * _area.Stretch * matrix.Stretch);
                 Tiling |= measure.Tiling;
-                return measure.Work;
+                return measure.Work + PaintExtras(fill: false, stroke: false);
             }
 
-            /// <summary>Painting with a named colour: the content stream of a tiling pattern.</summary>
-            private long Pattern(string name)
+            /// <summary>Selecting a named pattern (tiling or shading): validates immediately and saves cost for every paint.</summary>
+            private long Pattern(string name, bool stroking)
             {
-                if (scan.Find(resources, "Pattern", name) is not PdfStream pattern) return 0;
-                if (_document.AsNumber(pattern.Dict.Get("PatternType")) == 2) return 0;
+                var resolved = scan.Find(resources, "Pattern", name);
+                var dict = resolved switch { Dict d => d, PdfStream s => s.Dict, _ => null };
+                if (dict == null) return 0;
+                if (_document.AsNumber(dict.Get("PatternType")) == 2)
+                {
+                    var shCost = scan.ShadingCost(dict.Get("Shading"));
+                    if (stroking) { _strokePatWork = shCost; _strokePatCells = _strokePatDrawn = 0; }
+                    else { _fillPatWork = shCost; _fillPatCells = _fillPatDrawn = 0; }
+                    return shCost;
+                }
+                if (resolved is not PdfStream pattern) return 0;
                 // a pattern is laid out in the space of the page (or of the form it is used in), not in the current one
-                var size = scale * scan.MatrixOf(pattern.Dict.Get("Matrix")).Shrink;
-                scan.Tiling(pattern.Dict, size);
+                var mat = scan.MatrixOf(pattern.Dict.Get("Matrix"));
+                var size = scale * mat.Shrink;
+                var (cells, drawn) = scan.Tiling(pattern.Dict, size);
                 Tiling = true;
-                return scan.Stream(pattern, resources, size, stretch * scan.MatrixOf(pattern.Dict.Get("Matrix")).Stretch).Work;
+                var work = scan.Stream(pattern, resources, size, stretch * mat.Stretch).Work;
+                var perPaint = work + (long)Math.Min(MaxPageWork + 1, Math.Ceiling(cells / 1000.0));
+                if (stroking) { _strokePatWork = perPaint; _strokePatCells = cells; _strokePatDrawn = drawn; }
+                else { _fillPatWork = perPaint; _fillPatCells = cells; _fillPatDrawn = drawn; }
+                return work;
             }
 
-            /// <summary>A graphics state dictionary: the group of a soft mask is drawn, and it can select a font.</summary>
+            /// <summary>A graphics state dictionary: sets soft mask (charged on every paint) and optionally selects a font.</summary>
             private long GraphicsState(string name, ref bool changed)
             {
                 if (scan.Find(resources, "ExtGState", name) is not Dict state) return 0;
                 if (_document.Resolve(state.Get("Font")) is List<object?> { Count: >= 2 } font)
                 {
                     Size(Math.Abs(_document.AsNumber(font[1]) ?? 0), ref changed);
-                    Font(_document.Resolve(font[0]), ref changed);
+                    var fontTarget = _document.Resolve(font[0]);
+                    if (fontTarget is string or byte[])
+                    {
+                        var fName = _document.AsNameOrString(fontTarget);
+                        fontTarget = fName != null ? scan.Find(resources, "Font", fName) : null;
+                    }
+                    Font(fontTarget, ref changed);
                 }
-                if (_document.AsDict(state.Get("SMask")) is not { } mask || _document.Resolve(mask.Get("G")) is not PdfStream group) return 0;
-                var groupMatrix = scan.MatrixOf(group.Dict.Get("Matrix"));
-                var measure = scan.Stream(group, resources, scale * Shrink * groupMatrix.Shrink, stretch * _area.Stretch * groupMatrix.Stretch);
-                Tiling |= measure.Tiling;
-                return measure.Work;
+                if (state.ContainsKey("SMask"))
+                {
+                    var smaskObj = _document.Resolve(state.Get("SMask"));
+                    if (smaskObj is string s && s == "None")
+                    {
+                        if (!_uncertain) _sMaskWork = 0;
+                        return 0;
+                    }
+                    if (_document.AsDict(smaskObj) is { } mask && _document.Resolve(mask.Get("G")) is PdfStream group)
+                    {
+                        var groupMatrix = scan.MatrixOf(group.Dict.Get("Matrix"));
+                        var measure = scan.Stream(group, resources, scale * Shrink * groupMatrix.Shrink, stretch * _area.Stretch * groupMatrix.Stretch);
+                        Tiling |= measure.Tiling;
+                        _sMaskWork = _uncertain ? Math.Max(_sMaskWork, measure.Work) : measure.Work;
+                        return measure.Work;
+                    }
+                }
+                return 0;
             }
 
             private void Font(object? value, ref bool changed)
@@ -2400,12 +3119,12 @@ internal static class PdfPreflight
 
             private double GlyphScale => scale * Shrink * Math.Min(_fontSize, 1e6) * _textMatrix * _stretch;
 
-            /// <summary>The largest scale a glyph may be drawn at: the font size, the largest text matrix seen, the transform.</summary>
-            private double GlyphStretch => stretch * _area.Stretch * Math.Min(Math.Max(_fontSize, _fontLargest), 1e6) * _textLargest * Math.Max(_stretch, 1);
+            /// <summary>The largest scale a glyph may be drawn at: the font size, the largest text matrix and horizontal scaling seen, the transform.</summary>
+            private double GlyphStretch => stretch * _area.Stretch * Math.Min(Math.Max(_fontSize, _fontLargest), 1e6) * _textLargest * _stretchLargest;
 
             private double _fontLargest = 1;
 
-            /// <summary>Showing text: a string never shows more glyphs than it has bytes.</summary>
+            /// <summary>Showing text: Type 3 glyphs charge their procedure; ordinary fonts charge glyph count and rendered area.</summary>
             private long Text(long bytes, ref bool changed)
             {
                 if (_tilingFonts != null)
@@ -2421,13 +3140,24 @@ internal static class PdfPreflight
                     }
                 }
                 // a Type 3 glyph is measured again at the size it is shown at now (cheap when it is not larger than before)
-                if (_fontValue is Dict type3 && _document.AsName(type3.Get("Subtype")) == "Type3")
+                if (_fontValue is Dict type3 && _document.AsNameOrString(type3.Get("Subtype")) == "Type3")
                 {
                     var now = scan.Glyph(type3, resources, GlyphScale, GlyphStretch).Work;
                     if (now > _glyph) _glyph = now;
                 }
-                if (_glyph == 0) return 0;
-                return bytes > MaxPageWork ? MaxPageWork + 1 : _glyph * bytes;
+                if (bytes <= 0) return 0;
+                long cost;
+                if (_glyph > 0)
+                    cost = bytes > MaxPageWork ? MaxPageWork + 1 : _glyph * bytes;
+                else
+                {
+                    var pageArea = Math.Max(scan._pageWidth * scan._pageHeight, 1);
+                    var em = GlyphStretch;
+                    var glyphArea = 0.5 * em * em;
+                    var sharePerGlyph = double.IsFinite(glyphArea) ? Math.Min(1.0, glyphArea / pageArea) : 1.0;
+                    cost = bytes > MaxPageWork ? MaxPageWork + 1 : bytes + (long)Math.Ceiling(Math.Min(bytes, MaxPageWork) * sharePerGlyph * PaintWorkPerPage);
+                }
+                return cost + PaintExtras(fill: true, stroke: false);
             }
         }
     }

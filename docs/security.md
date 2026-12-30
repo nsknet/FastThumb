@@ -54,12 +54,12 @@ running.
 | PDF page work | 2,000,000 operators per page, nested content counted each time it runs, painting the whole page counted as 1,000 | Every PDF page PDFium loads, measured before PDFium is given the file: form XObjects, tiling patterns, soft masks, Type 3 glyphs and annotation appearances. PDFium expands these without a work limit and cannot be interrupted while it does | No |
 | PDF tiling patterns | 50 million cells over the page | Patterns PDFium would repeat in a loop that cannot be interrupted | No |
 | SVG layers | 4,096 megapixels of layers in all, 512 megapixels alive at once | Groups with an opacity, a mask, a clip path, a filter or a blend mode, and filter primitives, each drawn by librsvg into a surface of its own; also blurs above 500 px and filter regions above 9 times the picture | No |
-| One decompressed part | 256 MB | ZIP entries (DOCX, XLSX, PPTX, ODF, EPUB, XPS, ...), OLE streams, deflate and LZX sections. Both the declared size and the bytes that actually come out are checked | No |
-| XML nesting | 256 levels | Every XML part | No |
+| One decompressed part | 256 MB (512 MB total per call) | ZIP entries (DOCX, XLSX, PPTX, ODF, EPUB, XPS, ...), OLE streams, deflate and LZX sections. Both the declared size and the bytes that actually come out are checked, plus a 65,536-entry limit on ZIP central directories | No |
+| XML nesting and nodes | 256 levels, 2,000,000 nodes per call | Every XML part parsed in one call | No |
 | Recursion in readers and layout | While enough stack remains | Every recursive function checks the remaining stack before going deeper | No |
-| Embedded pictures | 64 megapixels | Larger: a JPEG is decoded at 1/2, 1/4 or 1/8 scale; other formats are left out | No |
-| Pages | 3000 pages (flow documents), 1000 slides, 500 XPS pages, 200 spreadsheet pages | Content beyond the limit is left out | No |
-| Spreadsheet cells | 20000 rows x 500 columns per sheet | Cells beyond are not read | No |
+| Embedded pictures | 64 megapixels per image, 384 MB total per call | Larger: a JPEG is decoded at 1/2, 1/4 or 1/8 scale; images beyond the total budget are left out | No |
+| Pages and drawing operations | 3000 pages (flow documents), 1000 slides, 500 XPS pages, 200 spreadsheet pages; 100,000 ops per page, 500,000 total | Content beyond the page limit is left out; excessive drawing ops or overdraw are rejected | No |
+| Spreadsheet cells | 20000 rows x 500 columns per sheet, 2,000,000 cells per workbook, 256 sheets | Cells beyond per-sheet bounds are not read; workbooks exceeding the total cell budget fail cleanly | No |
 | Page size | 1 to 14400 points per side | Sizes from the file are clamped (14400 pt is the PDF limit) | No |
 | Video frame | 8192 x 4352 pixels (about 35.7 megapixels), at most 16384 per side | Checked in the stream header, during stream probing and by the decoder before it allocates. Reported as `InvalidDocumentException` | No |
 | Video reading time | 60 seconds | Checked for every packet and at every point where FFmpeg polls for interruption. Exceeding it throws `TimeoutException` | `VideoOptions.Timeout` (must be positive) |
@@ -105,12 +105,15 @@ The limits stop the cheap attacks. Three things cannot be solved from inside the
    image codecs it bundles, FreeType (embedded fonts in XPS and DOCX) and Skia are native code. A crash there cannot
    be caught, and a memory-corruption bug may be exploitable. Keep FastThumb up to date: releases update these
    components when security fixes are published. The FFmpeg and dav1d versions are pinned in `build.sh`.
-2. **Documents and PDFs have no time limit.** Only video has a deadline. Loops are bounded, but a deliberately heavy
-   document can still keep one thread busy for seconds to tens of seconds. Use the `CancellationToken` to give up
-   on documents (it is checked between pages, during reads and while a PDF page is drawn). PDFium is serialised by
-   one process-wide lock, so one slow PDF makes other PDFs wait until it finishes or is cancelled.
-3. **There is no overall memory ceiling per input.** Each limit protects one allocation; several large parts in one
-   file still add up.
+2. **Native calls cannot always be interrupted mid-call.** `ResourceLimits.Timeout` (default 60 seconds) and the caller's
+   `CancellationToken` apply to every call (documents, PDFs, images and video): managed readers, layout, PDF pre-flight,
+   PDFium progressive rendering, libvips progress/kill callbacks, and FFmpeg packet/interrupt callbacks all check it, and
+   callers waiting for the process-wide PDFium lock respect cancellation. Even so, a single synchronous native draw call
+   inside Skia, FreeType, PDFium or a codec runs until its next checkpoint before stopping.
+3. **Native allocations are not bounded by a single process-wide ceiling.** Per-call aggregate budgets cap total
+   decompressed bytes, XML nodes, embedded decoded image memory, spreadsheet cells, drawing operations and work units,
+   but native libraries still maintain their own internal buffers and caches, so public-facing services should enforce
+   an OS-level memory cap around worker processes.
 
 ## Recommended deployment
 

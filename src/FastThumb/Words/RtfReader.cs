@@ -30,14 +30,52 @@ internal static class RtfReader
         "filetbl", "revtbl", "operator", "author", "title", "subject", "keywords", "doccomm", "private", "panose", "falt", "listtext", "pntext", "wgrffmtfilter",
     };
 
+    private sealed class SeededIntComparer : IEqualityComparer<int>
+    {
+        private readonly uint _seed = (uint)Guid.NewGuid().GetHashCode() | 1u;
+        public bool Equals(int x, int y) => x == y;
+        public int GetHashCode(int obj)
+        {
+            uint h = (uint)obj ^ _seed;
+            h *= 0x85EBCA6Bu;
+            h ^= h >> 13;
+            h *= 0xC2B2AE35u;
+            h ^= h >> 16;
+            return (int)h;
+        }
+    }
+
     public static IPageSource Read(byte[] data)
     {
+        const int MaxBlocks = 50_000;
+        const int MaxInlinesPerPara = 8_192;
+        const int MaxCellBlocks = 2_000;
+        const int MaxRowCells = 256;
+        const int MaxFonts = 4_096;
+        const int MaxColors = 4_096;
+
         var text = Encoding.Latin1.GetString(data); // byte-transparent: \'hh bytes are decoded with the document code page
         var codePage = Encoding.GetEncoding(1252);
-        var fonts = new Dictionary<int, string>();
+        var codePages = new Dictionary<int, Encoding?> { [1252] = codePage };
+        var badCodePages = 0;
+        var fastFonts = new string?[1024];
+        var extraFonts = new Dictionary<int, string>(new SeededIntComparer());
         var colors = new List<SKColor?>();
         float paperWidth = 12240, paperHeight = 15840, left = 1800, right = 1800, top = 1440, bottom = 1440;
         var defaultFont = 0;
+
+        void SetFont(int index, string name)
+        {
+            var clamped = Guard.ClampFontName(name);
+            if ((uint)index < (uint)fastFonts.Length) fastFonts[index] = clamped;
+            else if (extraFonts.Count < MaxFonts || extraFonts.ContainsKey(index)) extraFonts[index] = clamped;
+        }
+
+        string? GetFont(int index)
+        {
+            if ((uint)index < (uint)fastFonts.Length) return fastFonts[index];
+            return extraFonts.TryGetValue(index, out var name) ? name : null;
+        }
 
         var stack = new Stack<State>();
         var state = new State();
@@ -62,7 +100,7 @@ internal static class RtfReader
         }
         void Append(string value)
         {
-            if (state.Destination == "fonttbl") { fontName.Append(value); return; }
+            if (state.Destination == "fonttbl") { if (fontName.Length < Guard.MaxFontNameLength) fontName.Append(value); return; }
             if (state.Destination.Length > 0 || state.Hidden) return;
             buffer.Append(value);
         }
@@ -70,20 +108,30 @@ internal static class RtfReader
         {
             FlushBytes();
             if (buffer.Length == 0) return;
-            paragraph.Add(new TextInline { Props = state.Run.Clone(), Text = buffer.ToString() });
+            if (paragraph.Count < MaxInlinesPerPara)
+            {
+                Guard.ConsumeTextChars(buffer.Length);
+                paragraph.Add(new TextInline { Props = state.Run.Clone(), Text = buffer.ToString() });
+            }
             buffer.Clear();
         }
         void EndParagraph()
         {
             FlushText();
+            if (blocks.Count >= MaxBlocks) { paragraph.Clear(); return; }
             var block = new Paragraph { Props = state.Para.Clone(), MarkProps = state.Run.Clone(), Inlines = [.. paragraph] };
             paragraph.Clear();
-            if (state.InTable) cellBlocks.Add(block); else { FlushOrphanCells(); blocks.Add(block); }
+            if (state.InTable)
+            {
+                if (cellBlocks.Count < MaxCellBlocks) cellBlocks.Add(block);
+            }
+            else { FlushOrphanCells(); blocks.Add(block); }
         }
         void FlushOrphanCells()
         {
-            foreach (var cell in cells) blocks.AddRange(cell.Blocks);
-            blocks.AddRange(cellBlocks);
+            foreach (var cell in cells)
+                foreach (var b in cell.Blocks) { if (blocks.Count >= MaxBlocks) break; blocks.Add(b); }
+            foreach (var b in cellBlocks) { if (blocks.Count >= MaxBlocks) break; blocks.Add(b); }
             cells.Clear();
             cellBlocks.Clear();
         }
@@ -92,8 +140,10 @@ internal static class RtfReader
         const int MaxDepth = 1000;
         var flattened = 0;
         var i = 0;
-        while (i < text.Length)
+        var steps = 0;
+        while (i < text.Length && blocks.Count < MaxBlocks)
         {
+            if ((++steps & 1023) == 0) Guard.Check();
             var c = text[i];
             if (c == '{')
             {
@@ -119,12 +169,12 @@ internal static class RtfReader
                 FlushBytes();
                 if (state.Destination == "fonttbl")
                 {
-                    if (c == ';') { if (fontIndex >= 0) fonts[fontIndex] = fontName.ToString().Trim(); fontName.Clear(); }
-                    else fontName.Append(c);
+                    if (c == ';') { if (fontIndex >= 0) SetFont(fontIndex, fontName.ToString().Trim()); fontName.Clear(); }
+                    else if (fontName.Length < Guard.MaxFontNameLength) fontName.Append(c);
                 }
                 else if (state.Destination == "colortbl")
                 {
-                    if (c == ';') { colors.Add(red < 0 ? null : new SKColor((byte)red, (byte)Math.Max(0, green), (byte)Math.Max(0, blue))); red = green = blue = -1; }
+                    if (c == ';' && colors.Count < MaxColors) { colors.Add(red < 0 ? null : new SKColor((byte)Math.Clamp(red, 0, 255), (byte)Math.Clamp(green, 0, 255), (byte)Math.Clamp(blue, 0, 255))); red = green = blue = -1; }
                 }
                 else Append(c.ToString());
                 i++;
@@ -195,7 +245,17 @@ internal static class RtfReader
             switch (name)
             {
                 // document
-                case "ansicpg": try { codePage = Encoding.GetEncoding(parameter); } catch (Exception) { } break;
+                case "ansicpg":
+                    if (codePages.TryGetValue(parameter, out var knownCp))
+                    {
+                        if (knownCp != null) codePage = knownCp;
+                    }
+                    else if (parameter is >= 37 and <= 65001 && badCodePages < 16 && codePages.Count < 64)
+                    {
+                        try { codePage = Encoding.GetEncoding(parameter); codePages[parameter] = codePage; }
+                        catch (Exception) { codePages[parameter] = null; badCodePages++; }
+                    }
+                    break;
                 case "deff": defaultFont = parameter; break;
                 case "paperw": paperWidth = parameter; break;
                 case "paperh": paperHeight = parameter; break;
@@ -210,19 +270,19 @@ internal static class RtfReader
                     Append(((char)(ushort)(short)parameter).ToString());
                     skipChars = state.UnicodeSkip;
                     break;
-                case "uc": state.UnicodeSkip = parameter; break;
-                case "plain": FlushText(); state.Run = new RunProps { Size = 12, Font = fonts.GetValueOrDefault(defaultFont, "Times New Roman") }; state.Hidden = false; break;
+                case "uc": state.UnicodeSkip = Math.Clamp(parameter, 0, 16); break;
+                case "plain": FlushText(); state.Run = new RunProps { Size = 12, Font = GetFont(defaultFont) ?? "Times New Roman" }; state.Hidden = false; break;
                 case "b": FlushText(); state.Run.Bold = on; break;
                 case "i": FlushText(); state.Run.Italic = on; break;
                 case "ul": FlushText(); state.Run.Underline = on; break;
                 case "ulnone": FlushText(); state.Run.Underline = false; break;
-                case "fs": FlushText(); state.Run.Size = parameter / 2f; break;
-                case "f": FlushText(); if (fonts.TryGetValue(parameter, out var family) && family.Length > 0) state.Run.Font = family; break;
+                case "fs": FlushText(); state.Run.Size = Math.Clamp(parameter / 2f, 1f, 1000f); break;
+                case "f": FlushText(); if (GetFont(parameter) is { Length: > 0 } family) state.Run.Font = family; break;
                 case "cf": FlushText(); state.Run.Color = parameter > 0 && parameter < colors.Count && colors[parameter] is { } color ? color : SKColors.Black; break;
                 case "v": FlushText(); state.Hidden = on; break;
-                case "tab": FlushText(); if (state.Destination.Length == 0) paragraph.Add(new TabInline { Props = state.Run.Clone() }); break;
-                case "line": FlushText(); if (state.Destination.Length == 0) paragraph.Add(new BreakInline { Props = state.Run.Clone() }); break;
-                case "page": FlushText(); if (state.Destination.Length == 0) paragraph.Add(new BreakInline { Props = state.Run.Clone(), Page = true }); break;
+                case "tab": FlushText(); if (state.Destination.Length == 0 && paragraph.Count < MaxInlinesPerPara) paragraph.Add(new TabInline { Props = state.Run.Clone() }); break;
+                case "line": FlushText(); if (state.Destination.Length == 0 && paragraph.Count < MaxInlinesPerPara) paragraph.Add(new BreakInline { Props = state.Run.Clone() }); break;
+                case "page": FlushText(); if (state.Destination.Length == 0 && paragraph.Count < MaxInlinesPerPara) paragraph.Add(new BreakInline { Props = state.Run.Clone(), Page = true }); break;
                 case "emdash": Append("—"); break;
                 case "endash": Append("–"); break;
                 case "lquote": Append("‘"); break;
@@ -238,31 +298,42 @@ internal static class RtfReader
                 case "qr": state.Para.Align = Align.Right; break;
                 case "qj": state.Para.Align = Align.Justify; break;
                 case "ql": state.Para.Align = Align.Left; break;
-                case "li": state.Para.IndentLeft = parameter / 20f; break;
-                case "ri": state.Para.IndentRight = parameter / 20f; break;
-                case "fi": state.Para.FirstLine = parameter / 20f; break;
-                case "sb": state.Para.SpaceBefore = parameter / 20f; break;
-                case "sa": state.Para.SpaceAfter = parameter / 20f; break;
+                case "li": state.Para.IndentLeft = Math.Clamp(parameter / 20f, -1440f, 1440f); break;
+                case "ri": state.Para.IndentRight = Math.Clamp(parameter / 20f, -1440f, 1440f); break;
+                case "fi": state.Para.FirstLine = Math.Clamp(parameter / 20f, -1440f, 1440f); break;
+                case "sb": state.Para.SpaceBefore = Math.Clamp(parameter / 20f, 0f, 1440f); break;
+                case "sa": state.Para.SpaceAfter = Math.Clamp(parameter / 20f, 0f, 1440f); break;
                 case "sbauto": state.Para.AutoBefore = on; break;
                 case "saauto": state.Para.AutoAfter = on; break;
                 case "pagebb": state.Para.PageBreakBefore = on; break;
                 case "sl":
                     if (parameter == 0) { state.Para.Line = 240; state.Para.LineRule = "auto"; }
-                    else if (parameter < 0) { state.Para.Line = -parameter; state.Para.LineRule = "exact"; }
-                    else { state.Para.Line = parameter; state.Para.LineRule = "atLeast"; }
+                    else if (parameter < 0)
+                    {
+                        var abs = parameter == int.MinValue ? 28800 : Math.Clamp(-parameter, 20, 28800);
+                        state.Para.Line = abs;
+                        state.Para.LineRule = "exact";
+                    }
+                    else { state.Para.Line = Math.Clamp(parameter, 20, 28800); state.Para.LineRule = "atLeast"; }
                     break;
-                case "slmult": if (parameter == 1 && state.Para.Line > 0) state.Para.LineRule = "auto"; break;
+                case "slmult":
+                    if (parameter == 1 && state.Para.Line > 0)
+                    {
+                        state.Para.LineRule = "auto";
+                        state.Para.Line = Math.Clamp(state.Para.Line, 60f, 4800f);
+                    }
+                    break;
 
                 // tables
                 case "intbl": state.InTable = true; break;
                 case "trowd": edges.Clear(); rowBorders = false; break;
-                case "cellx": edges.Add(parameter / 20f); break;
+                case "cellx": if (edges.Count < MaxRowCells) edges.Add(parameter / 20f); break;
                 case "brdrs" or "brdrdb" or "brdrth" or "brdrhair" or "brdrdot" or "brdrdash": rowBorders = true; break;
                 case "cell":
                     if (state.Destination.Length > 0) break;
                     state.InTable = true;
                     EndParagraph();
-                    cells.Add(new Cell { Blocks = [.. cellBlocks] });
+                    if (cells.Count < MaxRowCells) cells.Add(new Cell { Blocks = [.. cellBlocks] });
                     cellBlocks.Clear();
                     break;
                 case "row":

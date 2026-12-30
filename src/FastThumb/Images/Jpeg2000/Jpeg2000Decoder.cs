@@ -84,18 +84,27 @@ internal static class Jpeg2000Decoder
         var (width, height) = At(reduce);
         request.Check(width, height);
 
-        // each component at the reduced resolution
+        // each component at the reduced resolution, with an aggregate sample cap across all components
         var count = stream.Components.Length;
         var planes = new float[count][];
         var bounds = new (int X0, int Y0, int Width, int Height)[count];
+        var maxTotalSamples = Math.Min(256L << 20, Math.Max(request.MaxPixels * 4L, 64L << 20));
+        long totalSamples = 0;
         for (var c = 0; c < count; c++)
         {
+            Guard.Check();
             var component = stream.Components[c];
             int cx0 = Geometry.CeilShift(Geometry.CeilDiv(stream.X0, component.Dx), reduce), cy0 = Geometry.CeilShift(Geometry.CeilDiv(stream.Y0, component.Dy), reduce);
             int cx1 = Geometry.CeilShift(Geometry.CeilDiv(stream.Width, component.Dx), reduce), cy1 = Geometry.CeilShift(Geometry.CeilDiv(stream.Height, component.Dy), reduce);
-            bounds[c] = (cx0, cy0, cx1 - cx0, cy1 - cy0);
-            request.Check(Math.Max(1, cx1 - cx0), Math.Max(1, cy1 - cy0));
-            planes[c] = new float[(long)(cx1 - cx0) * (cy1 - cy0)];
+            var cw = Math.Max(0, cx1 - cx0);
+            var ch = Math.Max(0, cy1 - cy0);
+            bounds[c] = (cx0, cy0, cw, ch);
+            request.Check(Math.Max(1, cw), Math.Max(1, ch));
+            var compSamples = (long)cw * ch;
+            totalSamples += compSamples;
+            if (totalSamples > maxTotalSamples)
+                throw new ResourceLimitExceededException("The JPEG 2000 components exceed the total sample budget.");
+            planes[c] = new float[compSamples];
         }
 
         var budget = new TileDecoder.Budget();
@@ -149,6 +158,7 @@ internal static class Jpeg2000Decoder
         float[] y = samples[0].Samples, cb = samples[1].Samples, cr = samples[2].Samples;
         for (var i = 0; i < y.Length; i++)
         {
+            if ((i & 0xFFFF) == 0) Guard.Check();
             if (reversible)
             {
                 var g = y[i] - MathF.Floor((cb[i] + cr[i]) / 4);

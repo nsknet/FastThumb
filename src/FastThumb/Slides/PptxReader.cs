@@ -24,13 +24,18 @@ internal static class PptxReader
         private readonly Dictionary<string, XElement?> _xml = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, Dictionary<string, string>> _rels = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, byte[]?> _bytes = new(StringComparer.OrdinalIgnoreCase);
+        private long _mediaBytes;
+        private const long MaxMediaBytes = 128L << 20;
 
         /// <summary>A part's bytes, read once: every shape that references the same picture shares the array.</summary>
         public byte[]? Bytes(string path)
         {
             if (_bytes.TryGetValue(path, out var hit)) return hit;
             var entry = zip.GetEntry(path);
-            return _bytes[path] = entry == null ? null : Guard.ReadAll(entry);
+            if (entry == null || _mediaBytes >= MaxMediaBytes) return _bytes[path] = null;
+            var bytes = Guard.ReadAll(entry, Math.Min(Guard.MaxPartBytes, MaxMediaBytes - _mediaBytes));
+            _mediaBytes += bytes.Length;
+            return _bytes[path] = bytes;
         }
 
         public XElement? Xml(string path)
@@ -89,7 +94,10 @@ internal static class PptxReader
         public Part? Parent;                                   // slide → layout → master
         public Theme Theme = new();
         public Dictionary<string, string> ColorMap = new(StringComparer.Ordinal);
-        public List<(XElement Shape, XElement Ph)>? Placeholders;
+        public Dictionary<string, XElement>? PlaceholdersByIdx;
+        public Dictionary<string, XElement>? PlaceholdersByFamily;
+        public Dictionary<string, XElement?>? MasterTxStyles;
+        public List<SlideShape>? InheritedShapes;
     }
 
     private sealed class Context
@@ -101,7 +109,7 @@ internal static class PptxReader
 
     public static SlideDeck Read(byte[] data)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         var context = new Context { Package = new Package(zip) };
         const string main = "ppt/presentation.xml";
         var presentation = context.Package.Xml(main) ?? throw new InvalidDataException("ppt/presentation.xml not found");
@@ -230,14 +238,22 @@ internal static class PptxReader
             break;
         }
 
-        // inherited decoration: non-placeholder shapes of the master, then of the layout
+        // inherited decoration: non-placeholder shapes of the master, then of the layout (built once per master/layout and shared across slides)
         var layout = slide.Parent;
         var master = layout?.Parent;
         var showMaster = (string?)slide.Root.Attribute("showMasterSp") != "0" && (string?)layout?.Root.Attribute("showMasterSp") != "0";
-        if (master != null && showMaster) AddShapes(context, master, master.Root.Element(P + "cSld")?.Element(P + "spTree"), data, Transform.Identity, inherited: true);
-        if (layout != null) AddShapes(context, layout, layout.Root.Element(P + "cSld")?.Element(P + "spTree"), data, Transform.Identity, inherited: true);
+        if (master != null && showMaster) data.Shapes.AddRange(InheritedOf(context, master));
+        if (layout != null) data.Shapes.AddRange(InheritedOf(context, layout));
         AddShapes(context, slide, slide.Root.Element(P + "cSld")?.Element(P + "spTree"), data, Transform.Identity, inherited: false);
         return data;
+    }
+
+    private static List<SlideShape> InheritedOf(Context context, Part part)
+    {
+        if (part.InheritedShapes != null) return part.InheritedShapes;
+        var temp = new SlideData();
+        AddShapes(context, part, part.Root.Element(P + "cSld")?.Element(P + "spTree"), temp, Transform.Identity, inherited: true);
+        return part.InheritedShapes = temp.Shapes;
     }
 
     private readonly record struct Transform(float ScaleX, float ScaleY, float OffsetX, float OffsetY)
@@ -301,25 +317,42 @@ internal static class PptxReader
         }
     }
 
-    /// <summary>The same placeholder one level up (layout, then master): matched by idx, else by type family.</summary>
+    /// <summary>The same placeholder one level up (layout, then master): O(1) indexed by idx and type family.</summary>
     private static XElement? FindPlaceholder(Part? part, string? type, string? index)
     {
         if (part == null) return null;
-        if (part.Placeholders == null)
-        {
-            var list = new List<(XElement Shape, XElement Ph)>();
-            foreach (var shape in part.Root.Element(P + "cSld")?.Element(P + "spTree")?.Elements(P + "sp") ?? [])
-                if (PlaceholderOf(shape) is { } ph) list.Add((shape, ph));
-            part.Placeholders = list;
-        }
         static string Family(string? t) => t switch { "ctrTitle" or "title" => "title", null or "body" or "subTitle" or "obj" => "body", _ => t };
-        XElement? byType = null;
-        foreach (var (shape, ph) in part.Placeholders)
+        if (part.PlaceholdersByIdx == null)
         {
-            if (index != null && (string?)ph.Attribute("idx") == index) return shape;
-            if (byType == null && Family((string?)ph.Attribute("type")) == Family(type) && (part.Parent == null || index == null)) byType = shape;
+            var byIdx = new Dictionary<string, XElement>(StringComparer.Ordinal);
+            var byFamily = new Dictionary<string, XElement>(StringComparer.Ordinal);
+            foreach (var shape in part.Root.Element(P + "cSld")?.Element(P + "spTree")?.Elements(P + "sp") ?? [])
+            {
+                if (PlaceholderOf(shape) is not { } ph) continue;
+                if ((string?)ph.Attribute("idx") is { } idx && !byIdx.ContainsKey(idx)) byIdx[idx] = shape;
+                var fam = Family((string?)ph.Attribute("type"));
+                if (!byFamily.ContainsKey(fam)) byFamily[fam] = shape;
+            }
+            part.PlaceholdersByIdx = byIdx;
+            part.PlaceholdersByFamily = byFamily;
         }
-        return byType;
+        if (index != null && part.PlaceholdersByIdx.TryGetValue(index, out var hit)) return hit;
+        if (part.Parent == null || index == null)
+            return part.PlaceholdersByFamily!.TryGetValue(Family(type), out var famHit) ? famHit : null;
+        return null;
+    }
+
+    private static XElement? MasterStyleOf(Part master, string category)
+    {
+        if (master.MasterTxStyles == null)
+        {
+            var map = new Dictionary<string, XElement?>(StringComparer.Ordinal);
+            if (master.Root.Element(P + "txStyles") is { } tx)
+                foreach (var child in tx.Elements())
+                    map.TryAdd(child.Name.LocalName, child);
+            master.MasterTxStyles = map;
+        }
+        return master.MasterTxStyles.TryGetValue(category, out var found) ? found : null;
     }
 
     private static void AddShape(Context context, Part part, XElement element, XElement? placeholder, SlideData data, Transform transform)
@@ -367,7 +400,7 @@ internal static class PptxReader
 
             var master = chain[^1].Part.Parent == null ? chain[^1].Part : part.Parent?.Parent ?? part.Parent ?? part;
             var category = placeholder == null ? "otherStyle" : type is "title" or "ctrTitle" ? "titleStyle" : type is null or "body" or "subTitle" or "obj" ? "bodyStyle" : "otherStyle";
-            var sources = new List<XElement?> { context.DefaultTextStyle, master.Root.Element(P + "txStyles")?.Element(P + category) };
+            var sources = new List<XElement?> { context.DefaultTextStyle, MasterStyleOf(master, category) };
             for (var i = chain.Count - 1; i >= 0; i--) sources.Add(chain[i].Shape.Element(P + "txBody")?.Element(A + "lstStyle"));
             var fontColor = Color(part, style?.Element(A + "fontRef"));
             var scale = (float?)body.Element(A + "bodyPr")?.Element(A + "normAutofit")?.Attribute("fontScale") is { } fontScale ? fontScale / 100000f : 1f;
@@ -382,37 +415,60 @@ internal static class PptxReader
     {
         var blocks = new List<Block>();
         var number = 0;
+        // Pre-index lvl1pPr..lvl9pPr once per source to avoid O(paragraphs x source children) rescans.
+        var levelSources = new XElement?[sources.Count][];
+        for (var i = 0; i < sources.Count; i++)
+        {
+            var src = sources[i];
+            if (src == null) continue;
+            var arr = new XElement?[9];
+            foreach (var child in src.Elements())
+            {
+                var n = child.Name.LocalName;
+                if (n.Length == 7 && n.StartsWith("lvl", StringComparison.Ordinal) && n.EndsWith("pPr", StringComparison.Ordinal) && n[3] is >= '1' and <= '9')
+                    arr[n[3] - '1'] ??= child;
+            }
+            levelSources[i] = arr;
+        }
+
+        var inlinesTotal = 0;
+        const int maxShapeInlines = 4000;
         foreach (var p in body.Elements(A + "p"))
         {
+            Guard.ConsumeWork();
+            if (inlinesTotal >= maxShapeInlines) break;
             var pPr = p.Element(A + "pPr");
             var level = Math.Clamp((int?)pPr?.Attribute("lvl") ?? 0, 0, 8);
             var para = new ParaProps();
-            var run = new RunProps { Size = 18, Font = title ? part.Theme.Major : part.Theme.Minor, Color = SchemeColor(part, "tx1", null) ?? SKColors.Black };
+            var run = new RunProps { Size = 18, Font = Guard.ClampFontName(title ? part.Theme.Major : part.Theme.Minor), Color = SchemeColor(part, "tx1", null) ?? SKColors.Black };
             string? bullet = null;
             // inherited styles first, then the shape style's font colour, then the shape's own list style and the paragraph
-            for (var i = 0; i < sources.Count - 1; i++) ApplyLevel(part, sources[i]?.Element(A + $"lvl{level + 1}pPr"), para, run, ref bullet);
+            for (var i = 0; i < levelSources.Length - 1; i++) ApplyLevel(part, levelSources[i]?[level], para, run, ref bullet);
             if (fontColor != null) run.Color = fontColor.Value;
             if (forceBold) run.Bold = true;
-            if (sources.Count > 0) ApplyLevel(part, sources[^1]?.Element(A + $"lvl{level + 1}pPr"), para, run, ref bullet);
+            if (levelSources.Length > 0) ApplyLevel(part, levelSources[^1]?[level], para, run, ref bullet);
             ApplyLevel(part, pPr, para, run, ref bullet);
             if (bullet == "#") bullet = $"{++number}."; else if (bullet == null) number = 0;
 
             var paragraph = new Paragraph { Props = para, MarkProps = Scaled(run, scale) };
             foreach (var e in p.Elements())
             {
+                if (inlinesTotal >= maxShapeInlines) break;
                 if (e.Name == A + "r" || e.Name == A + "fld")
                 {
                     var props = run.Clone();
                     ApplyRun(part, e.Element(A + "rPr"), props);
+                    var scaledProps = Scaled(props, scale);
                     var text = (string?)e.Element(A + "t") ?? "";
+                    Guard.ConsumeTextChars(text.Length);
                     var pieces = text.Split('\v', '\r', '\n'); // a vertical tab inside a run is a line break
-                    for (var k = 0; k < pieces.Length; k++)
+                    for (var k = 0; k < pieces.Length && inlinesTotal < maxShapeInlines; k++)
                     {
-                        if (k > 0) paragraph.Inlines.Add(new BreakInline { Props = Scaled(props, scale) });
-                        if (pieces[k].Length > 0) paragraph.Inlines.Add(new TextInline { Props = Scaled(props, scale), Text = pieces[k] });
+                        if (k > 0) { paragraph.Inlines.Add(new BreakInline { Props = scaledProps }); inlinesTotal++; }
+                        if (pieces[k].Length > 0) { paragraph.Inlines.Add(new TextInline { Props = scaledProps, Text = pieces[k] }); inlinesTotal++; }
                     }
                 }
-                else if (e.Name == A + "br") paragraph.Inlines.Add(new BreakInline { Props = Scaled(run, scale) });
+                else if (e.Name == A + "br") { paragraph.Inlines.Add(new BreakInline { Props = Scaled(run, scale) }); inlinesTotal++; }
             }
             if (p.Element(A + "endParaRPr") is { } end && paragraph.Inlines.Count == 0)
             {

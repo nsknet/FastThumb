@@ -226,13 +226,20 @@ internal static class DicomDecoder
         var bytesPerSample = Math.Max(1, h.BitsAllocated / 8);
         if (segments is < 1 or > 15 || segments != bytesPerSample * h.Samples) throw new InvalidDocumentException($"The DICOM RLE frame has {segments} segments.");
         var pixels = h.Rows * h.Columns;
-        var output = new byte[(long)pixels * bytesPerSample * h.Samples];
+        var expectedBytes = (long)pixels * bytesPerSample * h.Samples;
+        // PackBits expands at most 128 output bytes per 2 input bytes (64x): reject impossibly short frames before allocating gigabytes.
+        if (expectedBytes > 1_048_576 && (long)(frame.Length - 64) * 64 < expectedBytes)
+            throw new InvalidDocumentException("The DICOM RLE frame is too short for the declared image size.");
+        var output = new byte[expectedBytes];
         var plane = new byte[pixels];
         for (var s = 0; s < segments; s++)
         {
+            Guard.Check();
             var start = (int)BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(4 + s * 4));
             var end = s + 1 < segments ? (int)BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(8 + s * 4)) : frame.Length;
             if (start < 64 || end > frame.Length || end < start) throw new InvalidDocumentException("A DICOM RLE segment runs past its frame.");
+            if (pixels > 65_536 && (long)(end - start) * 64 < pixels)
+                throw new InvalidDocumentException("A DICOM RLE segment is too short for the declared image size.");
             PsdDecoder.PackBits(frame.AsSpan(start, end - start), plane);
             // segment s is byte (bytesPerSample - 1 - s % bytesPerSample) of sample plane s / bytesPerSample
             int sample = s / bytesPerSample, byteIndex = bytesPerSample - 1 - s % bytesPerSample;

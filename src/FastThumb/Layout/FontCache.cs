@@ -21,6 +21,8 @@ internal readonly record struct LineMetrics(float Ascent, float Descent, float L
 internal static class FontCache
 {
     private static readonly ConcurrentDictionary<(string Family, bool Bold, bool Italic), (SKTypeface Face, bool Faithful)> Typefaces = new();
+    // Separate rolling cache for unfound families so a hostile upload with random font names cannot lock out real fonts.
+    private static readonly ConcurrentDictionary<(string Family, bool Bold, bool Italic), (SKTypeface Face, bool Faithful)> UnknownTypefaces = new();
 
     /// <summary>Groups of families with identical metrics: any member stands in for any other without reflowing text.</summary>
     private static readonly string[][] MetricClones =
@@ -135,12 +137,19 @@ internal static class FontCache
 
     // family names come from documents: past this many (or for an absurd name) a face is resolved but not kept
     private const int MaxCached = 1024;
+    private const int MaxUnknownCached = 256;
 
     private static (SKTypeface Face, bool Faithful) Resolve(RunProps props)
     {
-        var key = (props.Font, props.Bold, props.Italic);
+        var family = props.Font.Length > 256 ? props.Font[..256] : props.Font;
+        var key = (family, props.Bold, props.Italic);
         if (Typefaces.TryGetValue(key, out var hit)) return hit;
-        return Typefaces.Count >= MaxCached || props.Font.Length > 256 ? Find(key) : Typefaces.GetOrAdd(key, Find);
+        if (UnknownTypefaces.TryGetValue(key, out hit)) return hit;
+        var resolved = Find(key);
+        if (resolved.Faithful || LookAlikes.ContainsKey(family) || !ReferenceEquals(resolved.Face, SKTypeface.Default))
+            return Typefaces.Count < MaxCached ? Typefaces.GetOrAdd(key, resolved) : resolved;
+        if (UnknownTypefaces.Count >= MaxUnknownCached) UnknownTypefaces.Clear();
+        return UnknownTypefaces.GetOrAdd(key, resolved);
     }
 
     private static (SKTypeface Face, bool Faithful) Find((string Family, bool Bold, bool Italic) key)
@@ -172,7 +181,11 @@ internal static class FontCache
 
         // look-alikes, breadth first, each with its clones; guards against cycles (DejaVu Sans ⇄ Verdana)
         var tried = new HashSet<string>(WithClones(key.Family), StringComparer.OrdinalIgnoreCase);
-        var queue = new Queue<string>(LookAlikes.GetValueOrDefault(key.Family) ?? []);
+        var queued = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { key.Family };
+        var queue = new Queue<string>();
+        if (LookAlikes.TryGetValue(key.Family, out var initial))
+            foreach (var item in initial)
+                if (queued.Add(item)) queue.Enqueue(item);
         while (queue.Count > 0)
         {
             var next = queue.Dequeue();
@@ -181,7 +194,9 @@ internal static class FontCache
                 if (!tried.Add(candidate)) continue;
                 if (Exact(candidate) is { } face) return (face, false);
             }
-            foreach (var further in LookAlikes.GetValueOrDefault(next) ?? []) queue.Enqueue(further);
+            if (LookAlikes.TryGetValue(next, out var more))
+                foreach (var further in more)
+                    if (queued.Add(further)) queue.Enqueue(further);
         }
         return (Load(key.Family) ?? SKTypeface.Default, false);
     }

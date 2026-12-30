@@ -13,6 +13,8 @@ internal static class SlideRenderer
         var text = Paginator.ForBoxes(document);
         // one decoded image per picture: readers share the bytes of a part referenced many times
         var images = new Dictionary<byte[], SKImage?>(ReferenceEqualityComparer.Instance);
+        // layout ops of shared shapes (e.g. master/layout text shapes reused across up to 1000 slides) are built once
+        var shapeOps = new Dictionary<SlideShape, PageScene.Op[]>(ReferenceEqualityComparer.Instance);
         foreach (var slide in deck.Slides.Take(Math.Min(SlideDeck.MaxSlides, maxSlides ?? int.MaxValue)))
         {
             var scene = new PageScene(deck.Width, deck.Height);
@@ -32,9 +34,22 @@ internal static class SlideRenderer
                 if (shape.Fill != null || shape.Stroke != null) scene.Shape(shape.Kind, shape.Bounds, shape.Fill, shape.Stroke, shape.StrokeWidth);
                 DrawImage(document, images, scene, shape.Image, shape.Bounds);
                 if (shape.Text.Count == 0) continue;
+                if (shapeOps.TryGetValue(shape, out var cached))
+                {
+                    scene.AppendOps(cached);
+                    continue;
+                }
                 var box = new SKRect(shape.Bounds.Left + shape.InsetLeft, shape.Bounds.Top + shape.InsetTop,
                     shape.Bounds.Right - shape.InsetRight, shape.Bounds.Bottom - shape.InsetBottom);
-                if (box.Width > 4) text.LayoutBox(scene, shape.Text, box, (int)shape.Anchor);
+                if (box.Width > 4)
+                {
+                    var mark = scene.Count;
+                    text.LayoutBox(scene, shape.Text, box, (int)shape.Anchor);
+                    var count = scene.Count - mark;
+                    var ops = count > 0 ? new PageScene.Op[count] : [];
+                    for (var i = 0; i < count; i++) ops[i] = scene.Ops[mark + i];
+                    shapeOps[shape] = ops;
+                }
             }
         }
         if (document.Pages.Count == 0) document.Pages.Add(new PageScene(deck.Width, deck.Height));

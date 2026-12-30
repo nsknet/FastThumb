@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using FastThumb.Scene;
 using SkiaSharp;
 
@@ -20,12 +21,27 @@ internal sealed class Paginator
     private float _top;
     private readonly float _bottom;
     private int _floats;                      // floating objects already placed at the bottom of the current page's z-order
+    private sealed class WordKeyComparer : IEqualityComparer<(SKFont Font, string Text)>
+    {
+        public static readonly WordKeyComparer Instance = new();
+        public bool Equals((SKFont Font, string Text) x, (SKFont Font, string Text) y) =>
+            ReferenceEquals(x.Font, y.Font) && Guard.SafeOrdinalComparer.Equals(x.Text, y.Text);
+        public int GetHashCode((SKFont Font, string Text) obj) =>
+            (RuntimeHelpers.GetHashCode(obj.Font) * 397) ^ Guard.SafeOrdinalComparer.GetHashCode(obj.Text);
+    }
+
+    private const int MaxFontsCached = 2048;
+    private const int MaxWordsCached = 32_768;
+    private const int MaxLineTokens = 512;
+    private const int MaxChunkChars = 256;
+
     private readonly Dictionary<(string Font, float Size, bool Bold, bool Italic), (SKFont Font, LineMetrics Metrics)> _fonts = new();
     private readonly Dictionary<(SKTypeface Face, float Size), (SKFont Font, LineMetrics Metrics)> _fontsByFace = new();
     // per-document shaping cache: the same word in the same font is measured once (documents repeat words heavily)
-    private readonly Dictionary<(SKFont Font, string Text), (ushort[] Glyphs, float[] Advances, float Width)> _words = new();
-    private readonly Dictionary<string, SKImage?> _images = new(StringComparer.Ordinal);
-    private float? _firstFooterHeight, _defaultFooterHeight;
+    private readonly Dictionary<(SKFont Font, string Text), (ushort[] Glyphs, float[] Advances, float Width)> _words = new(WordKeyComparer.Instance);
+    private readonly Dictionary<string, SKImage?> _images = new(Guard.SafeOrdinalComparer);
+    private (IReadOnlyList<PageScene.Op> Ops, float Top)? _firstHeader, _defaultHeader;
+    private (IReadOnlyList<PageScene.Op> Ops, float Height)? _firstFooter, _defaultFooter;
     private PageScene _scene = null!;
     private int _cellDepth;
     private int _lineBudget = int.MaxValue;   // box mode: lines still allowed in the current box
@@ -56,7 +72,10 @@ internal sealed class Paginator
     public void LayoutBox(PageScene scene, IReadOnlyList<Block> blocks, SKRect box, int anchor, int maxLines = int.MaxValue)
     {
         _scene = scene;
-        _lineBudget = maxLines;
+        var effectiveMaxLines = maxLines == int.MaxValue
+            ? Math.Clamp((int)Math.Ceiling(Math.Max(box.Height, 100f) / 4f) + 64, 128, 2000)
+            : maxLines;
+        _lineBudget = effectiveMaxLines;
         var mark = scene.Count;
         var floats = _floats;
         var y = box.Top;
@@ -65,7 +84,7 @@ internal sealed class Paginator
         var offset = (box.Height - (y - box.Top)) * (anchor == 1 ? 0.5f : 1f);
         if (Math.Abs(offset) < 0.5f) return;
         Rewind(mark, floats); // second pass at the anchored position (the word cache makes it cheap)
-        _lineBudget = maxLines;
+        _lineBudget = effectiveMaxLines;
         y = box.Top + offset;
         Layout(blocks, box.Left, box.Width, ref y);
     }
@@ -91,40 +110,71 @@ internal sealed class Paginator
         _document.Pages.Add(_scene);
         _floats = 0;
 
-        // header and footer of this page; a header taller than the top margin pushes the body down
+        // header and footer of this page: laid out once per kind (first/default) and replayed on every following page
         var page = _source.Page;
         var first = _document.Pages.Count == 1;
         float left = page.Left, width = page.Width - page.Left - page.Right;
         _top = page.Top;
         _cellDepth++;
+        var prevBudget = _lineBudget;
         try
         {
-            if (_source is IPageDecorations decorations && decorations.Header(first) is { Count: > 0 } header)
+            if (_source is IPageDecorations decorations)
             {
-                var y = decorations.HeaderDistance;
-                Layout(header, left, width, ref y);
-                _top = Math.Max(page.Top, Math.Min(y, page.Height * 0.5f));
-            }
-            if (_source is IPageDecorations bottom && bottom.Footer(first) is { Count: > 0 } footer)
-            {
-                ref var cachedHeight = ref (first ? ref _firstFooterHeight : ref _defaultFooterHeight);
-                float footerHeight;
-                if (cachedHeight is { } known) footerHeight = known;
-                else
+                ref var cachedHeader = ref (first ? ref _firstHeader : ref _defaultHeader);
+                if (cachedHeader is { } knownHeader)
+                {
+                    _scene.AppendOps(knownHeader.Ops);
+                    _top = knownHeader.Top;
+                }
+                else if (decorations.Header(first) is { Count: > 0 } header)
+                {
+                    var mark = _scene.Count;
+                    var y = decorations.HeaderDistance;
+                    _lineBudget = 200;
+                    Layout(header, left, width, ref y);
+                    var top = Math.Max(page.Top, Math.Min(y, page.Height * 0.5f));
+                    var ops = SnapshotOps(mark);
+                    cachedHeader = (ops, top);
+                    _top = top;
+                }
+
+                ref var cachedFooter = ref (first ? ref _firstFooter : ref _defaultFooter);
+                if (cachedFooter is { } knownFooter)
+                {
+                    _scene.AppendOps(knownFooter.Ops);
+                }
+                else if (decorations.Footer(first) is { Count: > 0 } footer)
                 {
                     var mark = _scene.Count;
                     var floats = _floats;
                     var measured = 0f;
+                    _lineBudget = 200;
                     Layout(footer, left, width, ref measured);       // measuring pass (once per footer kind)
                     Rewind(mark, floats);
-                    cachedHeight = footerHeight = measured;
+                    var y = Math.Max(page.Height - decorations.FooterDistance - measured, page.Height * 0.5f);
+                    mark = _scene.Count;
+                    _lineBudget = 200;
+                    Layout(footer, left, width, ref y);
+                    cachedFooter = (SnapshotOps(mark), measured);
                 }
-                var y = Math.Max(page.Height - bottom.FooterDistance - footerHeight, page.Height * 0.5f);
-                Layout(footer, left, width, ref y);
             }
         }
-        finally { _cellDepth--; }
+        finally
+        {
+            _lineBudget = prevBudget;
+            _cellDepth--;
+        }
         return true;
+    }
+
+    private PageScene.Op[] SnapshotOps(int fromIndex)
+    {
+        var count = _scene.Count - fromIndex;
+        if (count <= 0) return [];
+        var ops = new PageScene.Op[count];
+        for (var i = 0; i < count; i++) ops[i] = _scene.Ops[fromIndex + i];
+        return ops;
     }
 
     /// <summary>
@@ -144,18 +194,26 @@ internal sealed class Paginator
 
     private (SKFont Font, LineMetrics Metrics) FontOf(RunProps props)
     {
-        var propKey = (props.Font, props.Size, props.Bold, props.Italic);
+        var family = Guard.ClampFontName(props.Font);
+        var size = double.IsFinite(props.Size) ? Math.Clamp(props.Size, 1f, 1000f) : 11f;
+        var propKey = (family, size, props.Bold, props.Italic);
         if (_fonts.TryGetValue(propKey, out var hit)) return hit;
-        var key = (FontCache.Get(props), props.Size);
+        var normalized = ReferenceEquals(family, props.Font) && size == props.Size ? props : props.Clone();
+        normalized.Font = family;
+        normalized.Size = size;
+        var key = (FontCache.Get(normalized), size);
         if (!_fontsByFace.TryGetValue(key, out hit))
         {
-            var font = _document.Own(new SKFont(key.Item1, props.Size)
+            var font = _document.Own(new SKFont(key.Item1, size)
             { Subpixel = true, Edging = SKFontEdging.Antialias, Hinting = SKFontHinting.None, LinearMetrics = true });
             var metrics = font.Metrics;
-            _fontsByFace[key] = hit = (font, new LineMetrics(metrics.Ascent, metrics.Descent, metrics.Leading));
+            hit = (font, new LineMetrics(metrics.Ascent, metrics.Descent, metrics.Leading));
+            if (_fontsByFace.Count < MaxFontsCached) _fontsByFace[key] = hit;
         }
         // a stand-in face keeps the requested family's line spacing (Segoe UI set in Liberation Sans still spaces like Segoe UI)
-        return _fonts[propKey] = (hit.Font, FontCache.LineSpacing(props) is { } original ? original.Scale(props.Size) : hit.Metrics);
+        var resolved = (hit.Font, FontCache.LineSpacing(normalized) is { } original ? original.Scale(size) : hit.Metrics);
+        if (_fonts.Count < MaxFontsCached) _fonts[propKey] = resolved;
+        return resolved;
     }
 
     private SKImage? LoadImage(string relationshipId)
@@ -168,13 +226,18 @@ internal sealed class Paginator
 
     private (ushort[] Glyphs, float[] Advances, float Width) Shape(SKFont font, string text)
     {
+        if (text.Length > MaxChunkChars) text = text[..MaxChunkChars];
         if (_words.TryGetValue((font, text), out var hit)) return hit;
         var glyphs = font.GetGlyphs(text);
         var advances = font.GetGlyphWidths(glyphs);
         float width = 0;
         foreach (var advance in advances) width += advance;
-        return _words[(font, text)] = (glyphs, advances, width);
+        var result = (glyphs, advances, width);
+        if (_words.Count >= MaxWordsCached) _words.Clear();
+        return _words[(font, text)] = result;
     }
+
+    private static float SanitizeSpacing(float value) => double.IsFinite(value) ? Math.Clamp(value, 0f, 1440f) : 0f;
 
     /// <returns>true when layout must stop (page limit reached)</returns>
     private bool Layout(IEnumerable<Block> blocks, float x, float width, ref float y)
@@ -185,11 +248,13 @@ internal sealed class Paginator
         float pendingAfter = 0;
         var pendingAuto = false;
         var first = true;
+        var blockIndex = 0;
         foreach (var block in blocks)
         {
+            if ((blockIndex++ & 63) == 0) Guard.Check();
             if (block is Paragraph p)
             {
-                var before = p.Props.AutoBefore ? (first && _cellDepth > 0 ? 0 : AutoSpacing) : p.Props.SpaceBefore;
+                var before = p.Props.AutoBefore ? (first && _cellDepth > 0 ? 0 : AutoSpacing) : SanitizeSpacing(p.Props.SpaceBefore);
                 y += pendingAuto || p.Props.AutoBefore ? Math.Max(pendingAfter, before) : pendingAfter + before;
                 var scene = _scene;
                 var mark = _scene.Count;
@@ -208,7 +273,7 @@ internal sealed class Paginator
                     continue;
                 }
                 pendingAuto = p.Props.AutoAfter;
-                pendingAfter = pendingAuto ? AutoSpacing : p.Props.SpaceAfter;
+                pendingAfter = pendingAuto ? AutoSpacing : SanitizeSpacing(p.Props.SpaceAfter);
             }
             else if (block is Table t)
             {
@@ -285,17 +350,24 @@ internal sealed class Paginator
             lineWidth += bulletToken.Width;
         }
 
+        var inlineCount = 0;
+        var tokenCount = 0;
         foreach (var inline in p.Inlines)
         {
+            if ((inlineCount++ & 63) == 0) Guard.Check();
             switch (inline)
             {
                 case TextInline text:
                     var (font, fontMetrics) = FontOf(text.Props);
                     foreach (var (word, isSpace) in Split(text.Text))
                     {
+                        if ((++tokenCount & 255) == 0) Guard.Check();
                         var shaped = Shape(font, word);
                         var token = new Token { Font = font, Props = text.Props, Glyphs = shaped.Glyphs, Advances = shaped.Advances, Text = word, Width = shaped.Width, Space = isSpace }.With(fontMetrics);
-                        if (!isSpace && line.Count > 0 && lineWidth + token.Width > Available() && Flush(ref y, last: false)) return true;
+                        if (line.Count > 0 && (line.Count >= MaxLineTokens || (!isSpace && lineWidth + token.Width > Available()) || (isSpace && lineWidth + token.Width > Available() * 2f)))
+                        {
+                            if (Flush(ref y, last: false)) return true;
+                        }
                         if (isSpace && line.Count == 0 && !first) continue; // no leading space on wrapped lines
                         line.Add(token);
                         lineWidth += token.Width;
@@ -307,11 +379,17 @@ internal sealed class Paginator
                     ResolveTab();
                     var position = Start() - x + lineWidth;
                     var tabToken = new Token { Font = tabFont, Props = tab.Props }.With(tabMetrics);
-                    var stop = props.Tabs?.FirstOrDefault(t => t.Position > position + 0.5f) ?? default;
-                    if (stop.Position > 0 && stop.Kind == 0) tabToken.Width = stop.Position - position;
+                    var stop = FindTabStop(props.Tabs, position + 0.5f);
+                    if (stop.Position > 0 && stop.Kind == 0) tabToken.Width = Math.Min(stop.Position - position, Available());
                     else if (stop.Position > 0) { pendingTab = tabToken; pendingStop = stop.Position; pendingStart = position; pendingKind = stop.Kind; }
                     else if (props.FirstLine < 0 && first && position < props.IndentLeft - 0.5f) tabToken.Width = props.IndentLeft - position; // hanging indent acts as a stop
                     else tabToken.Width = TabWidth - position % TabWidth;
+                    if (line.Count > 0 && (line.Count >= MaxLineTokens || lineWidth + tabToken.Width > Available()))
+                    {
+                        if (Flush(ref y, last: false)) return true;
+                        position = Start() - x;
+                        tabToken.Width = Math.Min(tabToken.Width, Available());
+                    }
                     line.Add(tabToken);
                     lineWidth += tabToken.Width;
                     break;
@@ -366,12 +444,17 @@ internal sealed class Paginator
                 ascent = -metrics.Ascent; descent = metrics.Descent; leading = metrics.Leading;
             }
             var natural = ascent + descent + leading;
+            if (!double.IsFinite(natural) || natural < 1f) natural = 1f;
+            var rawLine = double.IsFinite(props.Line) ? props.Line : 240f;
             var height = props.LineRule switch
             {
-                "exact" => props.Line / 20f,
-                "atLeast" => Math.Max(natural, props.Line / 20f),
-                _ => natural * props.Line / 240f,
+                "exact" => rawLine / 20f,
+                "atLeast" => Math.Max(natural, rawLine / 20f),
+                _ => natural * rawLine / 240f,
             };
+            var minHeight = Math.Max(1f, natural * 0.25f);
+            if (!double.IsFinite(height) || height < minHeight) height = minHeight;
+            else if (height > 14400f) height = 14400f;
 
             // the line does not fit: continue on a fresh page (never inside a table cell — rows move as a whole)
             if (top + height > _bottom + 0.5f && _cellDepth == 0 && top > _top + 0.5f)
@@ -466,24 +549,57 @@ internal sealed class Paginator
         }
     }
 
-    /// <summary>Splits into word / single-space pieces; a line can break at a space or after a hyphen.</summary>
+    private static (float Position, int Kind) FindTabStop(List<(float Position, int Kind)>? tabs, float after)
+    {
+        if (tabs == null || tabs.Count == 0) return default;
+        // tabs are stored in ascending Position order: binary search in O(log N)
+        int lo = 0, hi = tabs.Count - 1, found = -1;
+        while (lo <= hi)
+        {
+            var mid = lo + ((hi - lo) >> 1);
+            if (tabs[mid].Position > after) { found = mid; hi = mid - 1; }
+            else lo = mid + 1;
+        }
+        return found >= 0 ? tabs[found] : default;
+    }
+
+    /// <summary>Splits into word / space pieces; breaks long unbroken words and coalesces runs of consecutive spaces.</summary>
     private static IEnumerable<(string Text, bool Space)> Split(string text)
     {
         var start = 0;
-        for (var i = 0; i < text.Length; i++)
+        var i = 0;
+        while (i < text.Length)
         {
-            if (text[i] == '-' && i > start && i + 1 < text.Length && text[i + 1] != ' ')
+            if (text[i] == ' ')
             {
-                yield return (text[start..(i + 1)], false); // a line may also break after a hyphen
-                start = i + 1;
+                if (i > start)
+                {
+                    foreach (var chunk in ChunkWord(text, start, i - start)) yield return (chunk, false);
+                }
+                var spaceStart = i;
+                while (i < text.Length && text[i] == ' ' && i - spaceStart < 32) i++;
+                yield return (i - spaceStart == 1 ? " " : text[spaceStart..i], true);
+                start = i;
                 continue;
             }
-            if (text[i] != ' ') continue;
-            if (i > start) yield return (text[start..i], false);
-            yield return (" ", true);
-            start = i + 1;
+            if (text[i] == '-' && i > start && i + 1 < text.Length && text[i + 1] != ' ')
+            {
+                foreach (var chunk in ChunkWord(text, start, i + 1 - start)) yield return (chunk, false);
+                start = i + 1;
+            }
+            i++;
         }
-        if (start < text.Length) yield return (text[start..], false);
+        if (start < text.Length)
+        {
+            foreach (var chunk in ChunkWord(text, start, text.Length - start)) yield return (chunk, false);
+        }
+    }
+
+    private static IEnumerable<string> ChunkWord(string text, int start, int length)
+    {
+        if (length <= MaxChunkChars) { yield return text.Substring(start, length); yield break; }
+        for (var offset = 0; offset < length; offset += MaxChunkChars)
+            yield return text.Substring(start + offset, Math.Min(MaxChunkChars, length - offset));
     }
 
     // ---- table ----------------------------------------------------------------------------------
@@ -521,6 +637,7 @@ internal sealed class Paginator
 
         for (var r = 0; r < table.Rows.Count; r++)
         {
+            if ((r & 31) == 0) Guard.Check();
             var row = table.Rows[r];
             var mark = _scene.Count;
             var floats = _floats;
@@ -541,11 +658,18 @@ internal sealed class Paginator
             if (_cellDepth == 0) rowBottom = Math.Min(rowBottom, _bottom); // a row taller than a whole page is cut at the bottom margin
 
             var column = 0;
-            foreach (var cell in row.Cells)
+            List<PageScene.Op>? fills = null;
+            for (var c = 0; c < row.Cells.Count; c++)
             {
+                if ((c & 255) == 0) Guard.Check();
+                var cell = row.Cells[c];
                 var (cellLeft, cellWidth) = CellBox(edges, column, cell.Span, total, origin, row.Cells.Count);
                 var cellRight = cellLeft + cellWidth;
-                if (cell.Fill is { } cellFill) _scene.InsertFill(mark, new SKRect(cellLeft, rowTop, cellRight, rowBottom), cellFill);
+                if (cell.Fill is { } cellFill)
+                {
+                    fills ??= [];
+                    fills.Add(new PageScene.ShapeOp(0, new SKRect(cellLeft, rowTop, cellRight, rowBottom), cellFill, null, 0));
+                }
                 var b = cell.Borders;
                 var t = table.Borders;
                 if (b.Top ?? (r == 0 ? t.Top : t.InsideH) ?? false) _scene.Line(cellLeft, rowTop, cellRight, rowTop, 0.5f, BorderColor);
@@ -554,6 +678,7 @@ internal sealed class Paginator
                 if (b.Right ?? (column + cell.Span >= edges.Length - 1 ? t.Right : t.InsideV) ?? false) _scene.Line(cellRight, rowTop, cellRight, rowBottom, 0.5f, BorderColor);
                 column += cell.Span;
             }
+            if (fills != null) _scene.InsertOps(mark, fills);
             y = rowBottom;
         }
         return false;

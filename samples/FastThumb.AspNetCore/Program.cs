@@ -1,4 +1,4 @@
-// FastThumb in an ASP.NET Core minimal API.
+// FastThumb in an ASP.NET Core minimal API (local demo sample: add authentication and CSRF protection before exposing publicly).
 //
 //   POST /files            multipart upload (field "file"): stores a 400 px WebP thumbnail and a square 160 px tile,
 //                          returns the id, format, page count, placeholder and the start of the text
@@ -10,13 +10,22 @@
 
 using System.Collections.Concurrent;
 using System.Security.Cryptography;
+using System.Text;
 using FastThumb;
 using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Inputs can be large: allow 100 MB uploads (the library itself stops at ResourceLimits.MaxInputBytes).
+// Cap uploads and decoded pixel counts for a multi-tenant web service.
 const long MaxUpload = 100L << 20;
+const long MaxWebPixels = 4096L * 4096;
+const int MaxCachedFiles = 100;
+var webLimits = ResourceLimits.Default with
+{
+    MaxInputBytes = MaxUpload,
+    MaxPixels = MaxWebPixels,
+    Timeout = TimeSpan.FromSeconds(15),
+};
 builder.WebHost.ConfigureKestrel(kestrel => kestrel.Limits.MaxRequestBodySize = MaxUpload);
 builder.Services.Configure<FormOptions>(form => form.MultipartBodyLengthLimit = MaxUpload);
 
@@ -37,7 +46,7 @@ builder.Services.AddSingleton<IThumbnailGenerator>(new ThumbnailGenerator(Thumbn
     MaxPages = 20,                       // thumbnails need page 1; 20 pages of text are plenty for a preview
     EncodeInParallel = false,            // the server already runs several requests at once
     Outputs = ThumbnailOutputs.Images | ThumbnailOutputs.Text | ThumbnailOutputs.Placeholder,
-    Limits = ResourceLimits.Default with { MaxInputBytes = MaxUpload },
+    Limits = webLimits,
 }));
 
 // The 160 px size is cut as a square tile; a second generator with Fit = Cover does it from the same upload.
@@ -50,14 +59,14 @@ builder.Services.AddKeyedSingleton<IThumbnailGenerator>("tile", new ThumbnailGen
     MaxPages = 1,
     EncodeInParallel = false,
     Outputs = ThumbnailOutputs.Images,
-    Limits = ResourceLimits.Default with { MaxInputBytes = MaxUpload },
+    Limits = webLimits,
 }));
 
-// Rendering is CPU-bound: run at most one document per core and let the other requests wait their turn.
+// Rendering is CPU-bound: run at most one document per core and reject excess traffic before buffering uploads.
 builder.Services.AddSingleton(new SemaphoreSlim(Environment.ProcessorCount));
 
-// A real application keeps the results in blob storage or a database; a dictionary keeps the sample self-contained.
-builder.Services.AddSingleton<ConcurrentDictionary<string, StoredFile>>();
+// Bounded in-memory cache with a per-process HMAC key so file ids cannot be probed across deployments.
+builder.Services.AddSingleton(new BoundedFileStore(MaxCachedFiles));
 
 // Tracing and metrics: the library reports to ThumbnailGenerator.TelemetryName ("FastThumb"). With the
 // OpenTelemetry.Extensions.Hosting package:
@@ -70,25 +79,34 @@ var app = builder.Build();
 
 app.MapGet("/", () => Results.Content(Page.Html, "text/html; charset=utf-8"));
 
-app.MapPost("/files", async (IFormFile file, IThumbnailGenerator thumbnails, [FromKeyedServices("tile")] IThumbnailGenerator tiles,
-    SemaphoreSlim gate, ConcurrentDictionary<string, StoredFile> store, CancellationToken cancellationToken) =>
+app.MapPost("/files", async (HttpRequest request, IThumbnailGenerator thumbnails, [FromKeyedServices("tile")] IThumbnailGenerator tiles,
+    SemaphoreSlim gate, BoundedFileStore store, CancellationToken cancellationToken) =>
 {
-    var data = await ReadAsync(file, cancellationToken);
-    // the same bytes always give the same output: the content hash is the id, and a repeated upload costs nothing
-    var id = Convert.ToHexStringLower(SHA256.HashData(data))[..32];
-    if (!store.TryGetValue(id, out var stored))
+    if (IsCrossSiteRequest(request)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (!await gate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken))
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    string id;
+    StoredFile stored;
+    try
     {
-        await gate.WaitAsync(cancellationToken);
-        try
+        var form = await request.ReadFormAsync(cancellationToken);
+        var file = form.Files.GetFile("file");
+        if (file is null) return Results.BadRequest("Missing form field 'file'.");
+        var data = await ReadAsync(file, cancellationToken);
+        var ext = Path.GetExtension(file.FileName).ToLowerInvariant();
+        id = store.KeyFor(ext, data);
+        if (!store.TryGet(id, out stored!))
         {
             var result = await Task.Run(() => thumbnails.Generate(data, file.FileName, cancellationToken), cancellationToken);
             var tile = await Task.Run(() => tiles.Generate(data, file.FileName, cancellationToken), cancellationToken);
+            var previewText = result.Text ?? "";
+            if (previewText.Length > 500) previewText = previewText[..500] + "…";
             stored = new StoredFile(result.Format, result.PageCount, result.HasMorePages, result.Find(400)?.Data, tile.Find(160)?.Data,
-                result.Placeholder, result.Text ?? "");
+                result.Placeholder, previewText);
+            store.Set(id, stored);
         }
-        finally { gate.Release(); }
-        store[id] = stored;
     }
+    finally { gate.Release(); }
     return Results.Ok(new
     {
         id,
@@ -99,20 +117,30 @@ app.MapPost("/files", async (IFormFile file, IThumbnailGenerator thumbnails, [Fr
         tile = stored.Tile is null ? null : $"/files/{id}/tile",
         thumbHash = stored.Placeholder?.ThumbHashBase64,
         color = stored.Placeholder?.AverageColor,
-        text = stored.Text.Length > 500 ? stored.Text[..500] + "…" : stored.Text,
+        text = stored.Text,
     });
 }).DisableAntiforgery();
 
-app.MapGet("/files/{id}/thumbnail", (string id, HttpContext http, ConcurrentDictionary<string, StoredFile> store) =>
-    Image(http, id, store.TryGetValue(id, out var stored) ? stored.Thumbnail : null));
+app.MapGet("/files/{id}/thumbnail", (string id, HttpContext http, BoundedFileStore store) =>
+    Image(http, id, store.TryGet(id, out var stored) ? stored.Thumbnail : null));
 
-app.MapGet("/files/{id}/tile", (string id, HttpContext http, ConcurrentDictionary<string, StoredFile> store) =>
-    Image(http, id, store.TryGetValue(id, out var stored) ? stored.Tile : null));
+app.MapGet("/files/{id}/tile", (string id, HttpContext http, BoundedFileStore store) =>
+    Image(http, id, store.TryGet(id, out var stored) ? stored.Tile : null));
 
-app.MapPost("/inspect", async (IFormFile file, IThumbnailGenerator thumbnails, CancellationToken cancellationToken) =>
+app.MapPost("/inspect", async (HttpRequest request, IThumbnailGenerator thumbnails, SemaphoreSlim gate, CancellationToken cancellationToken) =>
 {
-    var data = await ReadAsync(file, cancellationToken);
-    return Results.Ok(await Task.Run(() => thumbnails.Inspect(data, file.FileName, cancellationToken), cancellationToken));
+    if (IsCrossSiteRequest(request)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+    if (!await gate.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken))
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    try
+    {
+        var form = await request.ReadFormAsync(cancellationToken);
+        var file = form.Files.GetFile("file");
+        if (file is null) return Results.BadRequest("Missing form field 'file'.");
+        var data = await ReadAsync(file, cancellationToken);
+        return Results.Ok(await Task.Run(() => thumbnails.Inspect(data, file.FileName, cancellationToken), cancellationToken));
+    }
+    finally { gate.Release(); }
 }).DisableAntiforgery();
 
 // The library reports bad input with its own exception types: map them to status codes once, here.
@@ -121,13 +149,30 @@ app.Use(async (http, next) =>
     try { await next(http); }
     catch (Exception e) when (StatusFor(e) is { } status && !http.Response.HasStarted)
     {
-        // messages can quote native decoders: log them, but give the client only the kind of problem
-        app.Logger.LogWarning(e, "Upload rejected");
+        // messages can quote native decoders: neutralise control characters before logging, and give the client only the error type
+        app.Logger.LogWarning("Upload rejected ({Type}): {Message}", e.GetType().Name, SanitizeLog(e.Message));
         await Results.Problem(statusCode: status, title: e.GetType().Name).ExecuteAsync(http);
     }
 });
 
 app.Run();
+
+static bool IsCrossSiteRequest(HttpRequest request)
+{
+    var fetchSite = request.Headers["Sec-Fetch-Site"].ToString();
+    if (fetchSite.Equals("cross-site", StringComparison.OrdinalIgnoreCase)) return true;
+    var origin = request.Headers.Origin.ToString();
+    if (origin.Length > 0 && Uri.TryCreate(origin, UriKind.Absolute, out var uri))
+        return !string.Equals(uri.Authority, request.Host.Value, StringComparison.OrdinalIgnoreCase);
+    return false;
+}
+
+static string SanitizeLog(string text)
+{
+    var sb = new StringBuilder(text.Length);
+    foreach (var ch in text) sb.Append(ch is < ' ' or '\x7f' ? ' ' : ch);
+    return sb.ToString();
+}
 
 static int? StatusFor(Exception e) => e switch
 {
@@ -140,20 +185,49 @@ static int? StatusFor(Exception e) => e switch
 
 static async Task<byte[]> ReadAsync(IFormFile file, CancellationToken cancellationToken)
 {
-    using var buffer = new MemoryStream((int)Math.Min(file.Length, int.MaxValue));
+    using var buffer = new MemoryStream((int)Math.Min(file.Length, 65_536));
     await file.CopyToAsync(buffer, cancellationToken);
     return buffer.ToArray();
 }
 
-// Thumbnails never change for an id (it is the content hash): the browser may keep them for good.
+// Thumbnails never change for an id: the browser may cache them privately.
 static IResult Image(HttpContext http, string id, byte[]? data)
 {
     if (data is null) return Results.NotFound();
-    http.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+    http.Response.Headers.CacheControl = "private, max-age=3600";
     return Results.Bytes(data, "image/webp", entityTag: new Microsoft.Net.Http.Headers.EntityTagHeaderValue($"\"{id}\""));
 }
 
 sealed record StoredFile(DocumentFormat Format, int Pages, bool MorePages, byte[]? Thumbnail, byte[]? Tile, ThumbnailPlaceholder? Placeholder, string Text);
+
+sealed class BoundedFileStore(int capacity)
+{
+    private readonly byte[] _hmacKey = RandomNumberGenerator.GetBytes(32);
+    private readonly ConcurrentDictionary<string, StoredFile> _items = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<string> _order = new();
+
+    public string KeyFor(string extension, byte[] data)
+    {
+        using var hmac = new HMACSHA256(_hmacKey);
+        var extBytes = Encoding.UTF8.GetBytes(extension);
+        hmac.TransformBlock(extBytes, 0, extBytes.Length, null, 0);
+        hmac.TransformBlock([0], 0, 1, null, 0);
+        hmac.TransformFinalBlock(data, 0, data.Length);
+        return Convert.ToHexStringLower(hmac.Hash!)[..32];
+    }
+
+    public bool TryGet(string key, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out StoredFile? value) => _items.TryGetValue(key, out value);
+
+    public void Set(string key, StoredFile value)
+    {
+        if (_items.TryAdd(key, value))
+        {
+            _order.Enqueue(key);
+            while (_items.Count > capacity && _order.TryDequeue(out var oldest)) _items.TryRemove(oldest, out _);
+        }
+        else _items[key] = value;
+    }
+}
 
 static class Page
 {

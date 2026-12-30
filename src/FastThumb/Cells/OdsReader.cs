@@ -21,7 +21,7 @@ internal static class OdsReader
 
     public static List<SheetSnapshot> Read(byte[] data)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         XElement? Load(string name)
         {
             var entry = zip.GetEntry(name);
@@ -51,9 +51,21 @@ internal static class OdsReader
             var paragraph = new ParaProps();
             OdtReader.Resolve(context, name, paragraph, style.Font);
             style.Align = paragraph.Align switch { Align.Center => HAlign.Center, Align.Right => HAlign.Right, Align.Justify => HAlign.Left, _ => HAlign.General };
-            // cell-level properties, nearest style first
-            for (var current = name; current != null && context.Styles.TryGetValue(current, out var definition); current = (string?)definition.Attribute(Style + "parent-style-name"))
+            // cell-level properties, nearest style first (guard against cyclic parent-style-name)
+            HashSet<string>? visited = null;
+            var depth = 0;
+            for (var current = name; current != null && depth < 64 && context.Styles.TryGetValue(current, out var definition);
+                 current = (string?)definition.Attribute(Style + "parent-style-name"), depth++)
             {
+                if (depth > 0)
+                {
+                    if (current == name) break;
+                    if (depth >= 8)
+                    {
+                        visited ??= new HashSet<string>(StringComparer.Ordinal) { name };
+                        if (!visited.Add(current)) break;
+                    }
+                }
                 if (definition.Element(Style + "table-cell-properties") is not { } cp) continue;
                 style.Fill ??= FormatDetector.Color((string?)cp.Attribute(Fo + "background-color"));
                 bool Side(string side) => ((string?)cp.Attribute(Fo + side) ?? (string?)cp.Attribute(Fo + "border")) is { } value && !value.StartsWith("none", StringComparison.Ordinal);
@@ -69,6 +81,10 @@ internal static class OdsReader
         var sheets = new List<SheetSnapshot>();
         foreach (var table in content.Descendants(Table + "table"))
         {
+            Guard.Check();
+            if (sheets.Count >= SheetSnapshot.MaxSheets) break;
+            // Skip nested sub-tables inside cells; they are not top-level worksheets.
+            if (table.Ancestors(Table + "table-cell").Any()) continue;
             var sheet = new SheetSnapshot { Name = (string?)table.Attribute(Table + "name") ?? "", DefaultRowHeight = 12.8f, DefaultColumnWidth = 64 };
             sheets.Add(sheet);
             if (LayoutOf((string?)table.Attribute(Table + "style-name")) is { } pageLayout && pageLayout.Element(Style + "page-layout-properties") is { } layout)
@@ -98,6 +114,7 @@ internal static class OdsReader
             var row = 0;
             foreach (var tr in table.Descendants(Table + "table-row"))
             {
+                if ((row & 63) == 0) Guard.Check();
                 if (row > MaxRows) break;
                 var repeatRows = Math.Max(1, (int?)tr.Attribute(Table + "number-rows-repeated") ?? 1);   // from the file: never backwards
                 var height = Property((string?)tr.Attribute(Table + "style-name"), "table-row-properties", "row-height");
@@ -105,10 +122,11 @@ internal static class OdsReader
                 var col = 0;
                 foreach (var tc in tr.Elements())
                 {
+                    if ((col & 63) == 0) Guard.Check();
                     var repeat = Math.Clamp((int?)tc.Attribute(Table + "number-columns-repeated") ?? 1, 1, 1 << 20);   // the index stops past the kept columns
                     if (tc.Name == Table + "covered-table-cell") { col = Math.Min(col + repeat, MaxColumns + 1); continue; }
                     if (tc.Name != Table + "table-cell") continue;
-                    var text = string.Join("\n", tc.Elements(Text + "p").Select(p => p.Value));
+                    var text = DirectCellText(tc);
                     var styleName = (string?)tc.Attribute(Table + "style-name");
                     if (text.Length == 0 && styleName == null) { col = Math.Min(col + repeat, MaxColumns + 1); continue; }
                     var style = StyleOf(styleName);
@@ -126,13 +144,55 @@ internal static class OdsReader
                     if ((spanColumns > 1 || spanRows > 1) && sheet.Merges.Count < SheetSnapshot.MaxMerges) sheet.Merges.Add((row, col, row + spanRows - 1, col + spanColumns - 1));
                     col = Math.Min(col + repeat, MaxColumns + 1);
                 }
-                if (height != null) for (var i = 0; i < Math.Min(repeatRows, rowHasContent ? 1000 : 1); i++) sheet.RowHeights[row + i] = height.Value;
-                // a repeated row repeats its cells too; huge trailing repeats of empty rows only move the index
+                if (height != null) for (var i = 0; i < Math.Min(repeatRows, rowHasContent ? 1000 : 1) && row + i <= MaxRows; i++) sheet.RowHeights[row + i] = height.Value;
+                // a repeated row repeats its cells too; charge the aggregate cell budget and stop at MaxRows
                 if (rowHasContent && repeatRows > 1 && sheet.Rows.TryGetValue(row, out var source))
-                    for (var i = 1; i < Math.Min(repeatRows, 1000); i++) sheet.Rows[row + i] = new SortedList<int, CellData>(source);
+                {
+                    var copies = Math.Min(Math.Min(repeatRows, 1000), MaxRows - row + 1);
+                    for (var i = 1; i < copies; i++)
+                    {
+                        if ((i & 63) == 0) Guard.Check();
+                        Guard.ConsumeCells(source.Count);
+                        sheet.Rows[row + i] = new SortedList<int, CellData>(source);
+                    }
+                }
                 row = (int)Math.Min((long)row + repeatRows, int.MaxValue);
             }
         }
         return sheets;
+    }
+
+    /// <summary>Extracts paragraph text belonging directly to <paramref name="tc"/> without recursing into nested sub-tables.</summary>
+    private static string DirectCellText(XElement tc)
+    {
+        var sb = new System.Text.StringBuilder();
+        var first = true;
+        foreach (var p in tc.Elements(Text + "p"))
+        {
+            if (!first) sb.Append('\n');
+            first = false;
+            AppendText(p, sb);
+            if (sb.Length >= SheetSnapshot.MaxCellTextLength) break;
+        }
+        return sb.Length == 0 ? "" : SheetSnapshot.ClipText(sb.ToString());
+    }
+
+    private static void AppendText(XElement element, System.Text.StringBuilder sb)
+    {
+        foreach (var node in element.Nodes())
+        {
+            if (sb.Length >= SheetSnapshot.MaxCellTextLength) return;
+            if (node is XText t)
+            {
+                var remaining = SheetSnapshot.MaxCellTextLength - sb.Length;
+                var val = t.Value;
+                sb.Append(val.Length <= remaining ? val : val[..remaining]);
+            }
+            else if (node is XElement child && child.Name.Namespace != Table)
+            {
+                Guard.Deeper();
+                AppendText(child, sb);
+            }
+        }
     }
 }

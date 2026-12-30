@@ -56,14 +56,14 @@ internal static class ManagedImages
     };
 
     /// <summary>Width and height from the header alone, or null when the bytes are not a format read here.</summary>
-    public static (int Width, int Height)? Size(byte[] data, string? extension) => Find(data, extension) switch
+    public static (int Width, int Height)? Size(byte[] data, string? extension, long maxPixels = 268_435_456) => Find(data, extension) switch
     {
         Kind.Tga => Run(() => TgaDecoder.Size(data)),
         Kind.Psd => Run(() => PsdDecoder.Size(data)),
-        Kind.Eps => Run(() => EpsPreview.Size(data)),
+        Kind.Eps => Run(() => EpsPreview.Size(data, maxPixels)),
         Kind.Raw => OrTiff<(int, int)?>(data, () => Run(() => RawPreview.Size(data))),
         Kind.Jpeg2000 => Run(() => Jpeg2000.Jpeg2000Decoder.Size(data)),
-        Kind.Cdr => Run(() => CdrPreview.Size(data, DecodeRequest.Full(64L << 20))),
+        Kind.Cdr => Run(() => CdrPreview.Size(data, DecodeRequest.Full(Math.Min(maxPixels, 64L << 20)))),
         Kind.Dicom => Run(() => DicomDecoder.Size(data)),
         _ => null,
     };
@@ -108,6 +108,7 @@ internal static class ManagedImages
     public static byte[] Inflated(byte[] data, long maxBytes)
     {
         if (data.Length < 2 || data[0] != 0x1F || data[1] != 0x8B) return data;
+        var limit = Math.Min(maxBytes, SvgLimits.MaxSvgBytes);
         try
         {
             using var gzip = new System.IO.Compression.GZipStream(new MemoryStream(data, false), System.IO.Compression.CompressionMode.Decompress);
@@ -116,12 +117,15 @@ internal static class ManagedImages
             int read;
             while ((read = gzip.Read(buffer, 0, buffer.Length)) > 0)
             {
-                if (output.Length + read > maxBytes)
-                    throw new ResourceLimitExceededException($"The compressed SVG expands to more than {maxBytes:N0} bytes (ResourceLimits.MaxInputBytes).");
+                if (output.Length + read > limit)
+                    throw new ResourceLimitExceededException($"The compressed SVG expands to more than {limit:N0} bytes.");
                 output.Write(buffer, 0, read);
                 Guard.Check();
             }
-            return output.ToArray();
+            var result = output.ToArray();
+            if (result.Length >= 2 && result[0] == 0x1F && result[1] == 0x8B)
+                throw new ResourceLimitExceededException("Doubly gzip-compressed SVG files are not supported.");
+            return result;
         }
         catch (InvalidDataException e) { throw new InvalidDocumentException($"The compressed SVG is damaged ({e.Message})", e); }
     }
@@ -131,7 +135,13 @@ internal static class ManagedImages
     {
         VipsInit.Ensure();
         var image = NetVips.Image.NewFromBuffer(encoded);
-        try { request.Check(image.Width, image.Height); }
+        try
+        {
+            if (SvgLimits.IsSvgLoader(image))
+                throw new UnsupportedFormatException("Embedded previews cannot be SVG.");
+            request.Check(image.Width, image.Height);
+            VipsInit.CheckBandsAndBytes(image, request.MaxPixels);
+        }
         catch { image.Dispose(); throw; }
         return image;
     }

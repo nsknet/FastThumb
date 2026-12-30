@@ -33,10 +33,15 @@ internal static class MobiReader
         }
 
         using var text = new MemoryStream();
-        for (var r = 1; r <= textRecords && r < records && text.Length < MaxText; r++)   // records may overlap: the text is capped
+        var highWater = Math.Max(0, header);
+        for (var r = 1; r <= textRecords && r < records && text.Length < MaxText; r++)
         {
-            if (offsets[r] < 0 || offsets[r] > data.Length || offsets[r + 1] < offsets[r] || offsets[r + 1] > data.Length) continue;
-            var record = data.AsSpan(offsets[r], offsets[r + 1] - offsets[r]);
+            if ((r & 63) == 0) Guard.Check();
+            var startOff = offsets[r];
+            var endOff = offsets[r + 1];
+            if (startOff < highWater || startOff > data.Length || endOff < startOff || endOff > data.Length) continue;
+            highWater = endOff;
+            var record = data.AsSpan(startOff, endOff - startOff);
             var length = record.Length;
             // trailing entries: one backward-encoded size per set flag bit above bit 0, then the multibyte-overlap byte
             for (var bit = 15; bit >= 1 && length > 0; bit--)
@@ -53,29 +58,33 @@ internal static class MobiReader
             }
             if ((extraFlags & 1) != 0 && length > 0) length -= Math.Min((record[length - 1] & 3) + 1, length);
             record = record[..length];
+            var before = text.Length;
             if (compression == 1) text.Write(record[..Math.Min(record.Length, (int)Math.Max(0, MaxText - text.Length))]);
-            else PalmDoc(record, text);
+            else PalmDoc(record, text, MaxText);
+            Guard.ConsumeDecompressed(text.Length - before);
         }
         return new StaticSource(PageSetup.Default, HtmlReader.ParseBlocks(encoding.GetString(text.ToArray())));
     }
 
-    private const int MaxText = 64 << 20, MaxRecord = 64 << 10;   // a text record holds 4 KB of text
+    private const int MaxText = 8 << 20, MaxRecord = 64 << 10;   // a text record holds 4 KB of text
 
-    private static void PalmDoc(ReadOnlySpan<byte> input, MemoryStream output)
+    private static void PalmDoc(ReadOnlySpan<byte> input, MemoryStream output, long maxTotal)
     {
         var start = output.Length;
-        for (var i = 0; i < input.Length && output.Length - start < MaxRecord;)
+        var limit = Math.Min(start + MaxRecord, maxTotal);
+        for (var i = 0; i < input.Length && output.Length < limit;)
         {
+            if ((i & 1023) == 0) Guard.Check();
             var b = input[i++];
             if (b is 0 or (>= 9 and <= 0x7F)) output.WriteByte(b);
-            else if (b <= 8) { for (var k = 0; k < b && i < input.Length; k++) output.WriteByte(input[i++]); }
-            else if (b >= 0xC0) { output.WriteByte((byte)' '); output.WriteByte((byte)(b ^ 0x80)); }
+            else if (b <= 8) { for (var k = 0; k < b && i < input.Length && output.Length < limit; k++) output.WriteByte(input[i++]); }
+            else if (b >= 0xC0) { output.WriteByte((byte)' '); if (output.Length < limit) output.WriteByte((byte)(b ^ 0x80)); }
             else if (i < input.Length)
             {
                 var pair = ((b << 8) | input[i++]) & 0x3FFF;
                 int distance = pair >> 3, count = (pair & 7) + 3;
                 if (distance == 0) continue;
-                for (var k = 0; k < count; k++)
+                for (var k = 0; k < count && output.Length < limit; k++)
                 {
                     var from = output.Length - distance;
                     if (from < start) break;                 // a back-reference never leaves its own record
@@ -143,9 +152,11 @@ internal static class ChmReader
         if (headerLength < 0 || chunkSize < 0x14 || chunks < 0 || directory + (long)headerLength + (long)chunks * chunkSize > data.Length)
             throw new InvalidDataException("CHM directory is corrupt");
 
+        const int MaxDirectoryEntries = 100_000;
         var entries = new List<(string Name, int Section, long Offset, long Length)>();
-        for (var c = 0; c < chunks; c++)
+        for (var c = 0; c < chunks && entries.Count < MaxDirectoryEntries; c++)
         {
+            Guard.Check();
             var chunk = directory + headerLength + c * chunkSize;
             if (chunk + chunkSize > data.Length || !data.AsSpan(chunk, 4).SequenceEqual("PMGL"u8)) continue;
             var end = chunk + chunkSize - Math.Clamp(I32(chunk + 4), 0, chunkSize - 0x14);   // free space at the end of the chunk
@@ -158,8 +169,9 @@ internal static class ChmReader
                 do { b = data[at++]; value = (value << 7) | (uint)(b & 0x7F); } while ((b & 0x80) != 0 && at < end);
                 return value;
             }
-            while (at < end)
+            while (at < end && entries.Count < MaxDirectoryEntries)
             {
+                if ((entries.Count & 1023) == 0) Guard.Check();
                 var nameLength = (int)EncInt();
                 if (nameLength <= 0 || at + nameLength > end) break;
                 var name = Encoding.UTF8.GetString(data, at, nameLength);
@@ -171,11 +183,14 @@ internal static class ChmReader
         byte[] Section0(string name)
         {
             var e = entries.FirstOrDefault(x => x.Name == name);
-            return e.Name == null || e.Length <= 0 ? [] : data.AsSpan((int)(contentOffset + e.Offset), (int)e.Length).ToArray();
+            if (e.Name == null || e.Length <= 0 || e.Offset < 0) return [];
+            var start = contentOffset + e.Offset;
+            if (start < 0 || start + e.Length > data.Length) return [];
+            return data.AsSpan((int)start, (int)e.Length).ToArray();
         }
 
         byte[]? uncompressed = null;
-        byte[] Section1()
+        byte[] Section1(long neededEnd)
         {
             if (uncompressed != null) return uncompressed;
             byte[] content = Section0(ContentName), control = Section0(ControlName), reset = Section0(ResetName);
@@ -195,10 +210,12 @@ internal static class ChmReader
             var resetEveryLong = Math.Max(1L, resetInterval / Math.Max(1L, windowSize / 2) * Math.Max(1L, windowsPerReset));
             var resetEvery = (int)Math.Min(resetEveryLong, int.MaxValue);
 
+            var targetLen = Math.Min(total, Math.Min(Math.Max(0L, neededEnd), 64L * 1024 * 1024));
             var lzx = new Lzx(windowBits);
-            var output = new byte[Math.Min(total, 64L * 1024 * 1024)];
+            var output = new byte[targetLen];
             for (var b = 0; b < blockCount && (long)b * blockLength < output.Length; b++)
             {
+                Guard.Check();
                 if (tableOffset + (long)(b + 1) * 8 > reset.Length) break;
                 var from = BinaryPrimitives.ReadInt64LittleEndian(reset.AsSpan(tableOffset + b * 8));
                 var to = b + 1 < blockCount && tableOffset + (long)(b + 2) * 8 <= reset.Length
@@ -206,22 +223,45 @@ internal static class ChmReader
                 if (from < 0 || from >= content.Length || to < from) break;
                 if (b % resetEvery == 0) lzx.Reset();
                 var size = (int)Math.Min(blockLength, output.Length - (long)b * blockLength);
+                Guard.ConsumeDecompressed(size);
                 // a compressed 32 KB frame is never much larger: the table cannot make each frame re-read the whole section
                 lzx.Decompress(content.AsSpan((int)from, (int)(Math.Min(Math.Min(to, content.Length), from + MaxFrameInput) - from)), output.AsSpan(b * blockLength, size));
             }
             return uncompressed = output;
         }
 
+        var ordered = entries.OrderBy(x => string.Equals(x.Name, first, StringComparison.OrdinalIgnoreCase) ? 0 : 1).ToList();
+        long neededSection1End = 0;
+        long plannedRemaining = maxBytes;
+        foreach (var e in ordered)
+        {
+            if (e.Length <= 0 || e.Offset < 0 || !wanted(e.Name)) continue;
+            if (plannedRemaining <= 0) break;
+            var take = Math.Min(e.Length, plannedRemaining);
+            if (e.Section != 0) neededSection1End = Math.Max(neededSection1End, Math.Min(64L * 1024 * 1024, e.Offset + take));
+            plannedRemaining -= take;
+        }
+
         var result = new List<(string, byte[])>();
         var remaining = maxBytes;
-        foreach (var e in entries.OrderBy(x => string.Equals(x.Name, first, StringComparison.OrdinalIgnoreCase) ? 0 : 1))
+        foreach (var e in ordered)
         {
-            if (e.Length <= 0 || !wanted(e.Name)) continue;
+            if (e.Length <= 0 || e.Offset < 0 || !wanted(e.Name)) continue;
             if (remaining <= 0) break;
-            if (e.Section == 0) result.Add((e.Name, data.AsSpan((int)(contentOffset + e.Offset), (int)e.Length).ToArray()));
-            else if (e.Offset + e.Length <= Section1().Length) result.Add((e.Name, Section1().AsSpan((int)e.Offset, (int)e.Length).ToArray()));
-            else continue;
-            remaining -= e.Length;
+            var take = Math.Min(e.Length, remaining);
+            if (e.Section == 0)
+            {
+                var start = contentOffset + e.Offset;
+                if (start < 0 || start + take > data.Length) continue;
+                result.Add((e.Name, data.AsSpan((int)start, (int)take).ToArray()));
+            }
+            else
+            {
+                var sec1 = Section1(neededSection1End);
+                if (e.Offset + take <= sec1.Length) result.Add((e.Name, sec1.AsSpan((int)e.Offset, (int)take).ToArray()));
+                else continue;
+            }
+            remaining -= take;
         }
         return result;
     }

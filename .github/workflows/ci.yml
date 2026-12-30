@@ -6,6 +6,10 @@ on:
     paths-ignore: ['**.md', 'docs/**']
   pull_request:
   workflow_call:
+    inputs:
+      use_native_cache:
+        type: boolean
+        default: true
   workflow_dispatch:
 
 permissions:
@@ -22,6 +26,8 @@ env:
 jobs:
   native:
     uses: ./.github/workflows/native.yml
+    with:
+      use_cache: ${{ inputs.use_native_cache != false }}
 
   format:
     runs-on: ubuntu-24.04

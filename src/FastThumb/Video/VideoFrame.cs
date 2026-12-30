@@ -118,6 +118,7 @@ internal static unsafe partial class VideoFrame
         var source = (Source)GCHandle.FromIntPtr(opaque).Target!;
         try
         {
+            Guard.Check();
             return whence switch
             {
                 0x10000 => source.Stream.Length,   // size query
@@ -143,6 +144,8 @@ internal static unsafe partial class VideoFrame
     public static NetVips.Image Grab(Stream stream, out VideoFrameInfo info, double fraction = 0.5, int timeoutMs = 60_000)
     {
         if (!stream.CanSeek) throw new ArgumentException("The video stream must be seekable.", nameof(stream));
+        Guard.Check();
+        timeoutMs = Math.Min(timeoutMs, Guard.RemainingTimeoutMs());
         stream.Position = 0;
 
         var source = new Source(stream);
@@ -202,6 +205,8 @@ internal static unsafe partial class VideoFrame
     public static Images.PixelBuffer GrabBuffer(Stream stream, out VideoFrameInfo info, double fraction = 0.5, int timeoutMs = 60_000)
     {
         if (!stream.CanSeek) throw new ArgumentException("The video stream must be seekable.", nameof(stream));
+        Guard.Check();
+        timeoutMs = Math.Min(timeoutMs, Guard.RemainingTimeoutMs());
         stream.Position = 0;
 
         var source = new Source(stream);

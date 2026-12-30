@@ -30,12 +30,14 @@ internal static class OdpReader
         ZipArchive? zip = null;
         if (flat)
         {
+            if (data.Length > Guard.MaxPartBytes)
+                throw new ResourceLimitExceededException($"Flat OpenDocument file is larger than {Guard.MaxPartBytes >> 20} MB.");
             content = styles = Guard.ParseXml(FormatDetector.Decode(data, null)).Root;
             media = _ => null;
         }
         else
         {
-            zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+            zip = Guard.OpenZip(data);
             XElement? Load(string name)
             {
                 var entry = zip.GetEntry(name);
@@ -46,11 +48,16 @@ internal static class OdpReader
             content = Load("content.xml");
             styles = Load("styles.xml");
             var read = new Dictionary<string, byte[]?>(StringComparer.Ordinal);   // a picture used many times is read once, its array shared
+            long mediaBytes = 0;
+            const long maxMediaBytes = 128L << 20;
             media = name =>
             {
                 if (read.TryGetValue(name, out var hit)) return hit;
                 var entry = zip.GetEntry(name);
-                return read[name] = entry == null ? null : Guard.ReadAll(entry);
+                if (entry == null || mediaBytes >= maxMediaBytes) return read[name] = null;
+                var bytes = Guard.ReadAll(entry, Math.Min(Guard.MaxPartBytes, maxMediaBytes - mediaBytes));
+                mediaBytes += bytes.Length;
+                return read[name] = bytes;
             };
         }
         using var archive = zip;
@@ -64,28 +71,37 @@ internal static class OdpReader
             deck.Height = FormatDetector.Length((string?)layout.Attribute(Fo + "page-height")) ?? deck.Height;
         }
 
+        var graphicCache = new Dictionary<(string Style, XName Attr, XName Props), string?>();
         foreach (var page in content.Descendants(Draw + "page"))
         {
+            Guard.Check();
             if (deck.Slides.Count >= SlideDeck.MaxSlides) break;
             var slide = new SlideData();
             deck.Slides.Add(slide);
-            if (Graphic(context, (string?)page.Attribute(Draw + "style-name"), "fill", Style + "drawing-page-properties") == "solid" &&
-                FormatDetector.Color(Graphic(context, (string?)page.Attribute(Draw + "style-name"), "fill-color", Style + "drawing-page-properties")) is { } background)
+            if (Graphic(context, graphicCache, (string?)page.Attribute(Draw + "style-name"), "fill", Style + "drawing-page-properties") == "solid" &&
+                FormatDetector.Color(Graphic(context, graphicCache, (string?)page.Attribute(Draw + "style-name"), "fill-color", Style + "drawing-page-properties")) is { } background)
                 slide.Background = background;
-            AddShapes(context, page, slide, media);
+            AddShapes(context, graphicCache, page, slide, media);
         }
         return deck;
     }
 
-    /// <summary>A draw: attribute of a graphic style, searched up the parent-style chain.</summary>
-    private static string? Graphic(OdtReader.Context context, string? styleName, string attribute, XName? properties = null, XNamespace? ns = null)
+    /// <summary>A draw: attribute of a graphic style, searched up the parent-style chain and cached per (style, attr, element).</summary>
+    private static string? Graphic(OdtReader.Context context, Dictionary<(string, XName, XName), string?> cache, string? styleName, string attribute, XName? properties = null, XNamespace? ns = null)
     {
-        for (var guard = 0; styleName != null && guard < 20 && context.Styles.TryGetValue(styleName, out var style); guard++)
+        if (styleName == null) return null;
+        var props = properties ?? Style + "graphic-properties";
+        var attr = (ns ?? Draw) + attribute;
+        var key = (styleName, attr, props);
+        if (cache.TryGetValue(key, out var cached)) return cached;
+        string? found = null;
+        var cur = styleName;
+        for (var guard = 0; cur != null && guard < 20 && context.Styles.TryGetValue(cur, out var style); guard++)
         {
-            if ((string?)style.Element(properties ?? Style + "graphic-properties")?.Attribute((ns ?? Draw) + attribute) is { } value) return value;
-            styleName = (string?)style.Attribute(Style + "parent-style-name");
+            if ((string?)style.Element(props)?.Attribute(attr) is { } value) { found = value; break; }
+            cur = (string?)style.Attribute(Style + "parent-style-name");
         }
-        return null;
+        return cache[key] = found;
     }
 
     private static SKRect? Box(XElement e)
@@ -95,14 +111,15 @@ internal static class OdpReader
         return null;
     }
 
-    private static void AddShapes(OdtReader.Context context, XElement container, SlideData slide, Func<string, byte[]?> media)
+    private static void AddShapes(OdtReader.Context context, Dictionary<(string, XName, XName), string?> graphicCache, XElement container, SlideData slide, Func<string, byte[]?> media)
     {
         Guard.Deeper();
         foreach (var e in container.Elements())
         {
+            Guard.ConsumeWork();
             var name = e.Name.LocalName;
             if (e.Name.Namespace != Draw) continue;
-            if (name == "g") { AddShapes(context, e, slide, media); continue; }
+            if (name == "g") { AddShapes(context, graphicCache, e, slide, media); continue; }
             var styleName = (string?)e.Attribute(Presentation + "style-name") ?? (string?)e.Attribute(Draw + "style-name");
 
             if (name is "line" or "connector")
@@ -112,8 +129,8 @@ internal static class OdpReader
                 {
                     Kind = ShapeKind.Line,
                     Bounds = new SKRect(L("x1"), L("y1"), L("x2"), L("y2")),
-                    Stroke = FormatDetector.Color(Graphic(context, styleName, "stroke-color", ns: Svg)) ?? SKColors.Black,
-                    StrokeWidth = Math.Max(0.5f, FormatDetector.Length(Graphic(context, styleName, "stroke-width", ns: Svg)) ?? 0.75f),
+                    Stroke = FormatDetector.Color(Graphic(context, graphicCache, styleName, "stroke-color", ns: Svg)) ?? SKColors.Black,
+                    StrokeWidth = Math.Max(0.5f, FormatDetector.Length(Graphic(context, graphicCache, styleName, "stroke-width", ns: Svg)) ?? 0.75f),
                 });
                 continue;
             }
@@ -125,7 +142,12 @@ internal static class OdpReader
                 if (e.Element(Draw + "image") is { } image)
                 {
                     shape.Image = (string?)image.Attribute(Xlink + "href") is { } href ? media(href.TrimStart('.', '/')) : null;
-                    if (shape.Image == null && image.Element(Office + "binary-data") is { } binary) shape.Image = Convert.FromBase64String(binary.Value);
+                    if (shape.Image == null && image.Element(Office + "binary-data") is { } binary && binary.Value.Length <= (32 << 20))
+                    {
+                        var bytes = Convert.FromBase64String(binary.Value);
+                        Guard.ConsumeDecompressed(bytes.Length);
+                        shape.Image = bytes;
+                    }
                     if (shape.Image != null) slide.Shapes.Add(shape);
                     continue;
                 }
@@ -144,17 +166,17 @@ internal static class OdpReader
             }
 
             // fill and outline: frames holding text default to none, drawn shapes to the style's values
-            var fill = Graphic(context, styleName, "fill");
-            if (fill == "solid" || (fill == null && name != "frame" && Graphic(context, styleName, "fill-color") != null))
-                shape.Fill = FormatDetector.Color(Graphic(context, styleName, "fill-color"));
-            var stroke = Graphic(context, styleName, "stroke");
+            var fill = Graphic(context, graphicCache, styleName, "fill");
+            if (fill == "solid" || (fill == null && name != "frame" && Graphic(context, graphicCache, styleName, "fill-color") != null))
+                shape.Fill = FormatDetector.Color(Graphic(context, graphicCache, styleName, "fill-color"));
+            var stroke = Graphic(context, graphicCache, styleName, "stroke");
             if (stroke is "solid" or "dash" || (stroke == null && name != "frame"))
             {
-                shape.Stroke = FormatDetector.Color(Graphic(context, styleName, "stroke-color", ns: Svg)) ?? (name == "frame" ? null : SKColors.Black);
-                shape.StrokeWidth = Math.Max(0.5f, FormatDetector.Length(Graphic(context, styleName, "stroke-width", ns: Svg)) ?? 0.75f);
+                shape.Stroke = FormatDetector.Color(Graphic(context, graphicCache, styleName, "stroke-color", ns: Svg)) ?? (name == "frame" ? null : SKColors.Black);
+                shape.StrokeWidth = Math.Max(0.5f, FormatDetector.Length(Graphic(context, graphicCache, styleName, "stroke-width", ns: Svg)) ?? 0.75f);
             }
-            shape.Anchor = Graphic(context, styleName, "textarea-vertical-align") switch { "middle" => TextAnchor.Middle, "bottom" => TextAnchor.Bottom, _ => TextAnchor.Top };
-            float Padding(string side, float fallback) => FormatDetector.Length(Graphic(context, styleName, "padding-" + side, ns: Fo)) ?? fallback;
+            shape.Anchor = Graphic(context, graphicCache, styleName, "textarea-vertical-align") switch { "middle" => TextAnchor.Middle, "bottom" => TextAnchor.Bottom, _ => TextAnchor.Top };
+            float Padding(string side, float fallback) => FormatDetector.Length(Graphic(context, graphicCache, styleName, "padding-" + side, ns: Fo)) ?? fallback;
             shape.InsetLeft = Padding("left", 7.1f); shape.InsetRight = Padding("right", 7.1f); shape.InsetTop = Padding("top", 3.5f); shape.InsetBottom = Padding("bottom", 3.5f);
 
             // text defaults come from the shape's own (presentation / graphic) style, then each paragraph refines them

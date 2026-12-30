@@ -77,6 +77,10 @@ internal static class TgaDecoder
         if ((type & 8) == 0) stored = data.AsSpan(offset, storedLen);
         else
         {
+            var available = data.Length - offset;
+            // RLE TGA encodes at most 128 pixels per (1 + pixelBytes) bytes: reject tiny crafted headers before allocating gigabytes.
+            if (available <= 0 || (count32 > 65_536 && (long)available * 128 < count32 * (1 + pixelBytes)))
+                throw new InvalidDocumentException("The RLE TGA image data is too short for the declared size.");
             var unpacked = new byte[storedLen];
             Unpack(data.AsSpan(offset), unpacked, pixelBytes);
             stored = unpacked;

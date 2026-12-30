@@ -131,6 +131,7 @@ internal sealed unsafe class PixelBuffer : IDisposable
         NetVips.Image? owned3 = null;
         try
         {
+            VipsInit.CheckBandsAndBytes(image, Math.Max((long)image.Width * image.Height, 64L << 20));
             var cur = image;
             var interp = cur.Interpretation;
             if (interp == NetVips.Enums.Interpretation.Grey16)
@@ -157,18 +158,8 @@ internal sealed unsafe class PixelBuffer : IDisposable
             if (expected <= 0 || expected > int.MaxValue)
                 throw new ResourceLimitExceededException($"The image is {w} x {h} px ({bands} bands), more than this buffer can hold.");
 
-            using var kill = cancellation.Register(() =>
-            {
-                try { cur.SetKill(true); image.SetKill(true); }
-                catch (Exception e) when (e is NetVips.VipsException or ObjectDisposedException) { }
-            });
-            nint mem;
-            ulong size;
-            try { mem = cur.WriteToMemory(out size); }
-            catch (NetVips.VipsException) when (cancellation.IsCancellationRequested)
-            {
-                throw new OperationCanceledException(cancellation);
-            }
+            ulong size = 0;
+            var mem = VipsInit.RunWithKill(cur, () => cur.WriteToMemory(out size), image, cancellation);
             if (mem == 0 || size < (ulong)expected)
             {
                 if (mem != 0) NetVips.NetVips.Free(mem);

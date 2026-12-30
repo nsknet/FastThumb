@@ -122,13 +122,24 @@ internal static class PsdDecoder
         var bands = (colour ? 3 : 1) + (alpha ? 1 : 0);
         var rowBytes = psd.Depth == 1 ? (width + 7) / 8 : width * (psd.Depth / 8);
 
-        // the channels needed, planar, 8 bits a sample (16-bit keeps its high byte)
-        var planes = new byte[read][];
-        for (var c = 0; c < read; c++) planes[c] = new byte[(long)width * height];
         var d = data.AsSpan();
         var at = psd.ImageData;
         var compression = BinaryPrimitives.ReadUInt16BigEndian(d[at..]);
         at += 2;
+        var totalRaw = (long)read * height * rowBytes;
+        if (compression == 0 && at + totalRaw > d.Length)
+            throw new InvalidDocumentException("The PSD image data runs past the end of the file.");
+        if (compression == 1)
+        {
+            var countSize = psd.Large ? 4 : 2;
+            long headerEnd = at + (long)psd.Channels * height * countSize;
+            if (headerEnd > d.Length || (totalRaw > 1_048_576 && (d.Length - headerEnd) * 64 < totalRaw))
+                throw new InvalidDocumentException("The RLE PSD image data is too short for the declared size.");
+        }
+
+        // the channels needed, planar, 8 bits a sample (16-bit keeps its high byte)
+        var planes = new byte[read][];
+        for (var c = 0; c < read; c++) planes[c] = new byte[(long)width * height];
         var row = new byte[rowBytes];
         switch (compression)
         {

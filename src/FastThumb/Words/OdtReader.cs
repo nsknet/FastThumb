@@ -19,11 +19,12 @@ internal static class OdtReader
     {
         public Dictionary<string, XElement> Styles = new(StringComparer.Ordinal);
         public Dictionary<string, string> Fonts = new(StringComparer.Ordinal);
+        public Dictionary<string, float> ColumnWidths = new(StringComparer.Ordinal);
         public ParaProps DefaultPara = new();
         public RunProps DefaultRun = new() { Size = 12 };
 
         /// <summary>Same styles and fonts, private copies of the defaults (for one text container).</summary>
-        public Context Scoped() => new() { Styles = Styles, Fonts = Fonts, DefaultPara = DefaultPara.Clone(), DefaultRun = DefaultRun.Clone() };
+        public Context Scoped() => new() { Styles = Styles, Fonts = Fonts, ColumnWidths = ColumnWidths, DefaultPara = DefaultPara.Clone(), DefaultRun = DefaultRun.Clone() };
     }
 
     internal static Context CreateContext(params XElement?[] roots)
@@ -34,7 +35,7 @@ internal static class OdtReader
             if (root == null) continue;
             foreach (var face in root.Descendants(Style + "font-face"))
                 if ((string?)face.Attribute(Style + "name") is { } name && (string?)face.Attribute(Svg + "font-family") is { } family)
-                    context.Fonts[name] = family.Trim('\'', '"');
+                    context.Fonts[name] = Guard.ClampFontName(family.Trim('\'', '"'));
             foreach (var style in root.Descendants(Style + "style"))
                 if ((string?)style.Attribute(Style + "name") is { } name) context.Styles[name] = style;
             foreach (var style in root.Descendants(Style + "default-style"))
@@ -45,7 +46,7 @@ internal static class OdtReader
 
     public static IPageSource Read(byte[] data)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         XElement? Load(string name)
         {
             var entry = zip.GetEntry(name);
@@ -62,7 +63,7 @@ internal static class OdtReader
             if (root == null) continue;
             foreach (var face in root.Descendants(Style + "font-face"))
                 if ((string?)face.Attribute(Style + "name") is { } name && (string?)face.Attribute(Svg + "font-family") is { } family)
-                    context.Fonts[name] = family.Trim('\'', '"');
+                    context.Fonts[name] = Guard.ClampFontName(family.Trim('\'', '"'));
             foreach (var style in root.Descendants(Style + "style"))
                 if ((string?)style.Attribute(Style + "name") is { } name) context.Styles[name] = style;
             foreach (var style in root.Descendants(Style + "default-style"))
@@ -89,27 +90,35 @@ internal static class OdtReader
         if (para != null && style.Element(Style + "paragraph-properties") is { } pp)
         {
             para.Align = (string?)pp.Attribute(Fo + "text-align") switch { "center" => Align.Center, "end" or "right" => Align.Right, "justify" => Align.Justify, null => para.Align, _ => Align.Left };
-            para.SpaceBefore = FormatDetector.Length((string?)pp.Attribute(Fo + "margin-top")) ?? para.SpaceBefore;
-            para.SpaceAfter = FormatDetector.Length((string?)pp.Attribute(Fo + "margin-bottom")) ?? para.SpaceAfter;
-            para.IndentLeft = FormatDetector.Length((string?)pp.Attribute(Fo + "margin-left")) ?? para.IndentLeft;
-            para.IndentRight = FormatDetector.Length((string?)pp.Attribute(Fo + "margin-right")) ?? para.IndentRight;
-            para.FirstLine = FormatDetector.Length((string?)pp.Attribute(Fo + "text-indent")) ?? para.FirstLine;
+            if (FormatDetector.Length((string?)pp.Attribute(Fo + "margin-top")) is { } mt && double.IsFinite(mt)) para.SpaceBefore = Math.Clamp(mt, 0f, 1440f);
+            if (FormatDetector.Length((string?)pp.Attribute(Fo + "margin-bottom")) is { } mb && double.IsFinite(mb)) para.SpaceAfter = Math.Clamp(mb, 0f, 1440f);
+            if (FormatDetector.Length((string?)pp.Attribute(Fo + "margin-left")) is { } ml && double.IsFinite(ml)) para.IndentLeft = Math.Clamp(ml, -1440f, 1440f);
+            if (FormatDetector.Length((string?)pp.Attribute(Fo + "margin-right")) is { } mr && double.IsFinite(mr)) para.IndentRight = Math.Clamp(mr, -1440f, 1440f);
+            if (FormatDetector.Length((string?)pp.Attribute(Fo + "text-indent")) is { } ti && double.IsFinite(ti)) para.FirstLine = Math.Clamp(ti, -1440f, 1440f);
             if ((string?)pp.Attribute(Fo + "break-before") == "page") para.PageBreakBefore = true;
             if ((string?)pp.Attribute(Fo + "line-height") is { } height)
             {
-                if (height.EndsWith('%') && float.TryParse(height.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out var percent)) { para.Line = 240 * percent / 100; para.LineRule = "auto"; }
-                else if (FormatDetector.Length(height) is { } exact) { para.Line = exact * 20; para.LineRule = "exact"; }
+                if (height.EndsWith('%') && float.TryParse(height.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out var percent) && double.IsFinite(percent) && percent > 0)
+                {
+                    para.Line = 240f * Math.Clamp(percent, 25f, 2000f) / 100f;
+                    para.LineRule = "auto";
+                }
+                else if (FormatDetector.Length(height) is { } exact && double.IsFinite(exact) && exact > 0)
+                {
+                    para.Line = Math.Clamp(exact, 1f, 1440f) * 20f;
+                    para.LineRule = "exact";
+                }
             }
         }
         if (style.Element(Style + "text-properties") is { } tp)
         {
-            run.Size = FormatDetector.Length((string?)tp.Attribute(Fo + "font-size")) ?? run.Size;
+            if (FormatDetector.Length((string?)tp.Attribute(Fo + "font-size")) is { } fs && double.IsFinite(fs) && fs > 0) run.Size = Math.Clamp(fs, 1f, 1000f);
             if ((string?)tp.Attribute(Fo + "font-weight") is { } weight) run.Bold = weight is "bold" or "700" or "800" or "900";
             if ((string?)tp.Attribute(Fo + "font-style") is { } slant) run.Italic = slant is "italic" or "oblique";
             if ((string?)tp.Attribute(Style + "text-underline-style") is { } underline) run.Underline = underline != "none";
             run.Color = FormatDetector.Color((string?)tp.Attribute(Fo + "color")) ?? run.Color;
-            if ((string?)tp.Attribute(Style + "font-name") is { } face) run.Font = context.Fonts.GetValueOrDefault(face, face);
-            else if ((string?)tp.Attribute(Fo + "font-family") is { } family) run.Font = family.Trim('\'', '"');
+            if ((string?)tp.Attribute(Style + "font-name") is { } face) run.Font = Guard.ClampFontName(context.Fonts.GetValueOrDefault(face, face));
+            else if ((string?)tp.Attribute(Fo + "font-family") is { } family) run.Font = Guard.ClampFontName(family.Trim('\'', '"'));
         }
     }
 
@@ -127,6 +136,7 @@ internal static class OdtReader
         Guard.Deeper();
         foreach (var element in container.Elements())
         {
+            Guard.ConsumeWork();
             if (element.Name == Text + "p" || element.Name == Text + "h")
             {
                 var para = context.DefaultPara.Clone();
@@ -153,18 +163,34 @@ internal static class OdtReader
                 var widths = new List<float>();
                 foreach (var column in element.Elements(Table + "table-column"))
                 {
-                    var repeat = (int?)column.Attribute(Table + "number-columns-repeated") ?? 1;
+                    Guard.ConsumeWork();
+                    if (widths.Count >= Cell.MaxSpan) break;
+                    var repeat = Math.Clamp((int?)column.Attribute(Table + "number-columns-repeated") ?? 1, 1, 64);
                     float width = 0;
-                    if ((string?)column.Attribute(Table + "style-name") is { } name && context.Styles.TryGetValue(name, out var style))
-                        width = FormatDetector.Length((string?)style.Element(Style + "table-column-properties")?.Attribute(Style + "column-width")) ?? 0;
-                    for (var i = 0; i < Math.Min(repeat, 64); i++) widths.Add(width);
+                    if ((string?)column.Attribute(Table + "style-name") is { } name)
+                    {
+                        if (!context.ColumnWidths.TryGetValue(name, out width))
+                        {
+                            if (context.Styles.TryGetValue(name, out var style))
+                                width = FormatDetector.Length((string?)style.Element(Style + "table-column-properties")?.Attribute(Style + "column-width")) ?? 0;
+                            context.ColumnWidths[name] = width;
+                        }
+                    }
+                    var add = Math.Min(repeat, Cell.MaxSpan - widths.Count);
+                    for (var i = 0; i < add; i++) widths.Add(width);
                 }
+                var maxCells = 0;
+                var maxSpanSum = 0;
                 foreach (var tr in OwnRows(element))
                 {
+                    Guard.ConsumeWork();
                     var row = new Row();
+                    var spanSum = 0;
                     foreach (var tc in tr.Elements(Table + "table-cell"))
                     {
+                        Guard.ConsumeWork();
                         var cell = new Cell { Span = Math.Clamp((int?)tc.Attribute(Table + "number-columns-spanned") ?? 1, 1, Cell.MaxSpan) };
+                        spanSum = Math.Min(Cell.MaxSpan, spanSum + cell.Span);
                         if ((string?)tc.Attribute(Table + "style-name") is { } cellStyle && context.Styles.TryGetValue(cellStyle, out var definition) &&
                             definition.Element(Style + "table-cell-properties") is { } cp)
                         {
@@ -178,11 +204,19 @@ internal static class OdtReader
                         ReadBlocks(context, tc, cell.Blocks, null);
                         row.Cells.Add(cell);
                     }
-                    if (row.Cells.Count > 0) table.Rows.Add(row);
+                    if (row.Cells.Count > 0)
+                    {
+                        if (row.Cells.Count > maxCells) maxCells = row.Cells.Count;
+                        if (spanSum > maxSpanSum) maxSpanSum = spanSum;
+                        table.Rows.Add(row);
+                    }
                 }
                 if (table.Rows.Count == 0) continue;
-                var columns = Math.Min(table.Rows.Max(r => r.Cells.Sum(c => c.Span)), Cell.MaxSpan);   // the grid is sized from the file
+                var bound = Math.Max(widths.Count, Math.Max(maxCells * 2, 16));
+                var columns = Math.Min(maxSpanSum, Math.Min(Cell.MaxSpan, bound));
+                if (maxCells == 1 && widths.Count <= 1) columns = 1;
                 table.Grid = widths.Count >= columns ? widths.Take(columns).ToArray() : new float[columns];
+                Guard.ConsumeWork(columns);
                 output.Add(table);
             }
         }

@@ -85,6 +85,8 @@ internal static class PsdLayers
         }
 
         var canvas = new byte[(long)width * height * 4];
+        var maxGroupBytes = Math.Min(512L << 20, Math.Max((long)canvas.Length * 2, 128L << 20));
+        long groupBytes = 0;
         var root = new Frame(canvas, null, hidden: false, own: true);
         var frames = new Stack<Frame>();
         var current = root;
@@ -98,7 +100,8 @@ internal static class PsdLayers
                 var group = layers[groupOf[i]];
                 frames.Push(current);
                 var hidden = current.Hidden || group.Hidden;
-                var own = !hidden && !group.PassThrough && frames.Count <= MaxGroupBuffers;
+                var own = !hidden && !group.PassThrough && frames.Count <= MaxGroupBuffers && groupBytes + canvas.Length <= maxGroupBytes;
+                if (own) groupBytes += canvas.Length;
                 current = new Frame(own ? new byte[canvas.Length] : current.Buffer, group, hidden, own);
                 continue;
             }
@@ -107,10 +110,14 @@ internal static class PsdLayers
                 if (frames.Count == 0 || current.Group != layer) continue;      // a group record whose divider was not found
                 var done = current;
                 current = frames.Pop();
-                if (done.Own && !done.Hidden)
+                if (done.Own)
                 {
-                    var mask = Mask(data, layer, depth, large, width, height);
-                    Blend(current.Buffer, width, height, done.Buffer, 0, 0, width, height, Opacity(layer), layer.Blend, mask, clip: null);
+                    groupBytes = Math.Max(0, groupBytes - canvas.Length);
+                    if (!done.Hidden)
+                    {
+                        var mask = Mask(data, layer, depth, large, width, height);
+                        Blend(current.Buffer, width, height, done.Buffer, 0, 0, width, height, Opacity(layer), layer.Blend, mask, clip: null);
+                    }
                 }
                 current.ClipBase = null;
                 continue;
@@ -341,8 +348,10 @@ internal static class PsdLayers
         if (at + 4 > end) return null;
         var globalLength = Length(d, ref at, false, end);
         at += globalLength;
+        var blockSteps = 0;
         while (at + 12 <= end)
         {
+            if ((++blockSteps & 1023) == 0) Guard.Check();
             if (!d.Slice(at, 4).SequenceEqual("8BIM"u8) && !d.Slice(at, 4).SequenceEqual("8B64"u8)) { at++; continue; }   // padding
             var key = BinaryPrimitives.ReadUInt32BigEndian(d[(at + 4)..]);
             at += 8;

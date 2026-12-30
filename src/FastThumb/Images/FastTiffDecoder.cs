@@ -52,19 +52,22 @@ internal static unsafe class FastTiffDecoder
                 }
             }
 
+            var totalTagInts = 0;
             uint[]? ReadInts(uint ty, uint cnt, int valOff)
             {
-                if (cnt > 1_048_576) return null;
+                if (cnt > 1_048_576 || totalTagInts + (long)cnt > 2_097_152) return null;
                 var n = (int)cnt;
                 var elem = ty switch { 1 => 1, 3 => 2, 4 => 4, _ => 0 };
                 if (elem == 0) return null;
                 var total = (long)n * elem;
                 long baseOff = total <= 4 ? valOff : U32(valOff);
                 if (baseOff < 0 || baseOff + total > dataLen) return null;
+                totalTagInts += n;
                 var result = new uint[n];
                 var b = (int)baseOff;
                 for (var i = 0; i < n; i++)
                 {
+                    if ((i & 0xFFFF) == 0) Guard.Check();
                     var at = b + i * elem;
                     result[i] = ty switch { 1 => basePtr[at], 3 => U16(at), _ => U32(at) };
                 }
@@ -84,6 +87,7 @@ internal static unsafe class FastTiffDecoder
 
             for (var i = 0; i < count; i++)
             {
+                if ((i & 255) == 0) Guard.Check();
                 var entry = ifd + 2 + i * 12;
                 var tag = U16(entry);
                 var ty = U16(entry + 2);
@@ -154,12 +158,16 @@ internal static unsafe class FastTiffDecoder
             int rowBytes = (int)rowBytesLong, totalBytes = (int)totalBytesLong, stripBytes = (int)stripBytesLong;
 
             long totalCompressedBytes = 0;
+            var maxCompressedBytes = Math.Max((long)dataLen * 4, 16L << 20);
             for (var i = 0; i < expectedStrips; i++)
             {
+                if ((i & 4095) == 0) Guard.Check();
                 long start = stripOffsets[i];
                 long len = stripCounts[i];
                 if (start < 0 || len < 0 || start + len > dataLen) return null;
                 totalCompressedBytes += len;
+                if (totalCompressedBytes > maxCompressedBytes)
+                    throw new ResourceLimitExceededException("The TIFF strips overlap excessively.");
             }
             // Reject truncated uncompressed TIFF headers BEFORE allocating a huge pixel buffer or falling back to libvips
             // (a 200-byte fake header claiming 14000x14000x4 uncompressed must never zero-fill 784 MB).
@@ -387,11 +395,11 @@ internal static unsafe class FastTiffDecoder
                 continue;
             }
 
+            if (outPos >= dstLen) break;
             var curStart = outPos;
             int curLen;
             if (code < 256)
             {
-                if (outPos >= dstLen) break;
                 dst[outPos++] = (byte)code;
                 curLen = 1;
             }
@@ -399,14 +407,15 @@ internal static unsafe class FastTiffDecoder
             {
                 var sOff = (int)offsets[code];
                 var sLen = (int)lengths[code];
-                if (sLen <= 8 && outPos + 8 <= dstLen)
+                var avail = dstLen - outPos;
+                if (sLen <= 8 && avail >= 8)
                 {
                     var tmp = Unsafe.ReadUnaligned<ulong>(dst + sOff);
                     Unsafe.WriteUnaligned(dst + outPos, tmp);
                     outPos += sLen;
                     curLen = sLen;
                 }
-                else if (outPos + sLen <= dstLen)
+                else if (sLen <= avail)
                 {
                     Buffer.MemoryCopy(dst + sOff, dst + outPos, sLen, sLen);
                     outPos += sLen;
@@ -414,7 +423,6 @@ internal static unsafe class FastTiffDecoder
                 }
                 else
                 {
-                    var avail = dstLen - outPos;
                     if (avail > 0) Buffer.MemoryCopy(dst + sOff, dst + outPos, avail, avail);
                     outPos = dstLen;
                     break;
@@ -424,7 +432,8 @@ internal static unsafe class FastTiffDecoder
             {
                 var sLen = prevLen + 1;
                 var firstByte = dst[prevPos];
-                if (prevLen <= 7 && outPos + 8 <= dstLen)
+                var avail = dstLen - outPos;
+                if (prevLen <= 7 && avail >= 8)
                 {
                     var tmp = Unsafe.ReadUnaligned<ulong>(dst + prevPos);
                     Unsafe.WriteUnaligned(dst + outPos, tmp);
@@ -432,7 +441,7 @@ internal static unsafe class FastTiffDecoder
                     outPos += sLen;
                     curLen = sLen;
                 }
-                else if (outPos + sLen <= dstLen)
+                else if (sLen <= avail)
                 {
                     Buffer.MemoryCopy(dst + prevPos, dst + outPos, prevLen, prevLen);
                     dst[outPos + prevLen] = firstByte;
@@ -441,7 +450,6 @@ internal static unsafe class FastTiffDecoder
                 }
                 else
                 {
-                    var avail = dstLen - outPos;
                     var copy = Math.Min(avail, prevLen);
                     if (copy > 0) Buffer.MemoryCopy(dst + prevPos, dst + outPos, copy, copy);
                     if (avail > prevLen) dst[outPos + prevLen] = firstByte;

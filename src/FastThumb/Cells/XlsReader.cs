@@ -13,6 +13,7 @@ namespace FastThumb.Cells;
 /// </summary>
 internal static class XlsReader
 {
+    private const int MaxRows = 20000;
     private sealed class Font { public RunProps Props = new() { Font = "Arial", Size = 10 }; public int Color = 0x7FFF; }
 
     public static List<SheetSnapshot> Read(byte[] data)
@@ -36,30 +37,35 @@ internal static class XlsReader
         SKColor Indexed(int index) => index is >= 0 and < 64 ? new SKColor(0xFF000000 | palette[index]) : index == 65 ? SKColors.White : SKColors.Black;
 
         // ---- workbook globals ----
+        var globalRecords = 0;
         for (var at = 0; at + 4 <= book.Length;)
         {
+            if ((++globalRecords & 1023) == 0) Guard.Check();
             int id = U16(at), length = U16(at + 2), d = at + 4;
+            var recEnd = Math.Min(d + length, book.Length);
             switch (id)
             {
                 case 0x2F: throw new NotSupportedException("Encrypted workbook");
                 case 0x22: date1904 = U16(d) == 1; break;
-                case 0x31:
+                case 0x31 when fonts.Count < 65_536:
                     var font = new Font();
                     font.Props.Size = U16(d) / 20f;
                     font.Props.Italic = (U16(d + 2) & 2) != 0;
                     font.Color = U16(d + 4);
                     font.Props.Bold = U16(d + 6) >= 600;
-                    font.Props.Underline = book[d + 10] != 0;
-                    font.Props.Font = ShortString(book, d + 14);
+                    font.Props.Underline = d + 10 < recEnd && book[d + 10] != 0;
+                    font.Props.Font = Guard.ClampFontName(ShortString(book, d + 14, recEnd));
                     fonts.Add(font);
                     if (fonts.Count == 4) fonts.Add(font); // index 4 is never stored: keep later indices aligned
                     break;
-                case 0x41E: formats[U16(d)] = LongString(book, d + 2); break;
-                case 0xE0: cellFormats.Add((U16(d), U16(d + 2), U16(d + 6), (uint)I32(d + 10), (uint)I32(d + 14), U16(d + 18))); break;
+                case 0x41E when formats.Count < 65_536: formats[U16(d)] = LongString(book, d + 2, recEnd); break;
+                case 0xE0 when cellFormats.Count < 65_536: cellFormats.Add((U16(d), U16(d + 2), U16(d + 6), (uint)I32(d + 10), (uint)I32(d + 14), U16(d + 18))); break;
                 case 0x92:
-                    for (int i = 0, count = U16(d); i < count && i < 56; i++) palette[8 + i] = (uint)(book[d + 2 + i * 4] << 16 | book[d + 3 + i * 4] << 8 | book[d + 4 + i * 4]);
+                    for (int i = 0, count = U16(d); i < count && i < 56 && d + 2 + i * 4 + 3 < recEnd; i++) palette[8 + i] = (uint)(book[d + 2 + i * 4] << 16 | book[d + 3 + i * 4] << 8 | book[d + 4 + i * 4]);
                     break;
-                case 0x85: sheetInfos.Add((I32(d), book[d + 4] == 0, book[d + 5] == 0, ShortString(book, d + 6))); break;
+                case 0x85 when sheetInfos.Count < SheetSnapshot.MaxSheets && d + 6 <= recEnd:
+                    sheetInfos.Add((I32(d), book[d + 4] == 0, book[d + 5] == 0, ShortString(book, d + 6, recEnd)));
+                    break;
                 case 0xFC: at = ReadSharedStrings(book, at, strings); continue;
             }
             if (id == 0x0A) break;
@@ -86,25 +92,28 @@ internal static class XlsReader
 
         // ---- sheets ----
         var sheets = new List<SheetSnapshot>();
+        var seenOffsets = new HashSet<int>();
         foreach (var info in sheetInfos)
         {
+            Guard.Check();
             var sheet = new SheetSnapshot { Name = info.Name, Visible = info.Visible && info.Worksheet, DefaultRowHeight = 12.75f, DefaultColumnWidth = SheetSnapshot.WidthToPoints(8.43 + 5.0 / 7, defaultFont) };
             sheets.Add(sheet);
-            if (!sheet.Visible || info.Offset <= 0 || info.Offset + 4 > book.Length) continue;
+            if (!sheet.Visible || info.Offset <= 0 || info.Offset + 4 > book.Length || !seenOffsets.Add(info.Offset)) continue;
             (int Row, int Column)? pendingString = null;
             var autoRatio = SheetSnapshot.AutoRowRatio(defaultFont, sheet.DefaultRowHeight);
             sheet.DefaultRowHeight *= autoRatio;
             var validSetup = true;
             var columnBudget = 1 << 20;                          // COLINFO ranges in all: each may repeat a thousand columns
 
-            // a column past the kept ones goes to a cell that is thrown away (BIFF8 itself stops at 255)
+            // a row or column past the kept ones goes to a cell that is thrown away
             var discarded = new CellData();
-            CellData Cell(int row, int column) => column <= SheetSnapshot.MaxColumn ? sheet.Cell(row, column) : discarded;
+            CellData Cell(int row, int column) => row <= MaxRows && column <= SheetSnapshot.MaxColumn ? sheet.Cell(row, column) : discarded;
             void Number(int row, int column, int xf, double value)
             {
                 var cell = Cell(row, column);
+                if (ReferenceEquals(cell, discarded)) return;
                 cell.Style = Style(xf);
-                cell.Text = NumberFormat.Format(value, cell.Style.Format, date1904);
+                cell.Text = SheetSnapshot.ClipText(NumberFormat.Format(value, cell.Style.Format, date1904));
                 cell.Numeric = true;
             }
             static double Rk(int rk)
@@ -113,11 +122,14 @@ internal static class XlsReader
                 return (rk & 1) != 0 ? value / 100 : value;
             }
 
+            var records = 0;
             for (var at = info.Offset; at + 4 <= book.Length;)
             {
+                if ((++records & 1023) == 0) Guard.Check();
                 int id = U16(at), length = U16(at + 2), d = at + 4;
                 if (id == 0x0A) break;
                 if (d + length > book.Length) break;
+                var recEnd = d + length;
                 switch (id)
                 {
                     case 0x225:
@@ -126,10 +138,12 @@ internal static class XlsReader
                         break;
                     case 0x55: sheet.DefaultColumnWidth = SheetSnapshot.WidthToPoints(U16(d) + 5.0 / 7, defaultFont); break;
                     case 0x7D:
+                        var colWidth = SheetSnapshot.WidthToPoints(U16(d + 4) / 256.0, defaultFont);
+                        var colHidden = (U16(d + 8) & 1) != 0;
                         for (int c = U16(d), last = Math.Min(U16(d + 2), U16(d) + 1000); c <= last && columnBudget-- > 0; c++)
                         {
-                            sheet.ColumnWidths[c] = SheetSnapshot.WidthToPoints(U16(d + 4) / 256.0, defaultFont);
-                            if ((U16(d + 8) & 1) != 0) sheet.HiddenColumns.Add(c);
+                            sheet.ColumnWidths[c] = colWidth;
+                            if (colHidden) sheet.HiddenColumns.Add(c);
                         }
                         break;
                     case 0x208:
@@ -139,29 +153,38 @@ internal static class XlsReader
                         break;
                     case 0xFD:
                         var shared = Cell(U16(d), U16(d + 2));
-                        shared.Style = Style(U16(d + 4));
-                        var index = I32(d + 6);
-                        shared.Text = index >= 0 && index < strings.Count ? strings[index] : "";
+                        if (!ReferenceEquals(shared, discarded))
+                        {
+                            shared.Style = Style(U16(d + 4));
+                            var index = I32(d + 6);
+                            shared.Text = index >= 0 && index < strings.Count ? strings[index] : "";
+                        }
                         break;
                     case 0x204:
                         var label = Cell(U16(d), U16(d + 2));
-                        label.Style = Style(U16(d + 4));
-                        label.Text = LongString(book, d + 6);
+                        if (!ReferenceEquals(label, discarded))
+                        {
+                            label.Style = Style(U16(d + 4));
+                            label.Text = SheetSnapshot.ClipText(LongString(book, d + 6, recEnd));
+                        }
                         break;
                     case 0x203: Number(U16(d), U16(d + 2), U16(d + 4), F64(d + 6)); break;
                     case 0x27E: Number(U16(d), U16(d + 2), U16(d + 4), Rk(I32(d + 6))); break;
                     case 0xBD:
-                        for (int column = U16(d + 2), p = d + 4; p + 6 <= d + length - 2; p += 6, column++) Number(U16(d), column, U16(p), Rk(I32(p + 2)));
+                        for (int column = U16(d + 2), p = d + 4; p + 6 <= recEnd - 2; p += 6, column++) Number(U16(d), column, U16(p), Rk(I32(p + 2)));
                         break;
                     case 0x201: Cell(U16(d), U16(d + 2)).Style = Style(U16(d + 4)); break;
                     case 0xBE:
-                        for (int column = U16(d + 2), p = d + 4; p + 2 <= d + length - 2; p += 2, column++) Cell(U16(d), column).Style = Style(U16(p));
+                        for (int column = U16(d + 2), p = d + 4; p + 2 <= recEnd - 2; p += 2, column++) Cell(U16(d), column).Style = Style(U16(p));
                         break;
                     case 0x205:
                         var flag = Cell(U16(d), U16(d + 2));
-                        flag.Style = Style(U16(d + 4));
-                        flag.Centered = true;
-                        flag.Text = book[d + 7] == 0 ? (book[d + 6] != 0 ? "TRUE" : "FALSE") : ErrorText(book[d + 6]);
+                        if (!ReferenceEquals(flag, discarded))
+                        {
+                            flag.Style = Style(U16(d + 4));
+                            flag.Centered = true;
+                            flag.Text = book[d + 7] == 0 ? (book[d + 6] != 0 ? "TRUE" : "FALSE") : ErrorText(book[d + 6]);
+                        }
                         break;
                     case 0x06:
                         // formula: the cached result is in the record; a string result follows in a STRING record
@@ -169,18 +192,21 @@ internal static class XlsReader
                         if (U16(d + 12) == 0xFFFF)
                         {
                             var result = Cell(row, col);
-                            result.Style = Style(U16(d + 4));
-                            switch (book[d + 6])
+                            if (!ReferenceEquals(result, discarded))
                             {
-                                case 0: pendingString = (row, col); break;
-                                case 1: result.Text = book[d + 8] != 0 ? "TRUE" : "FALSE"; result.Centered = true; break;
-                                case 2: result.Text = ErrorText(book[d + 8]); result.Centered = true; break;
+                                result.Style = Style(U16(d + 4));
+                                switch (book[d + 6])
+                                {
+                                    case 0: pendingString = (row, col); break;
+                                    case 1: result.Text = book[d + 8] != 0 ? "TRUE" : "FALSE"; result.Centered = true; break;
+                                    case 2: result.Text = ErrorText(book[d + 8]); result.Centered = true; break;
+                                }
                             }
                         }
                         else Number(row, col, U16(d + 4), F64(d + 6));
                         break;
                     case 0x207:
-                        if (pendingString is { } target) Cell(target.Row, target.Column).Text = LongString(book, d);
+                        if (pendingString is { } target) Cell(target.Row, target.Column).Text = SheetSnapshot.ClipText(LongString(book, d, recEnd));
                         pendingString = null;
                         break;
                     case 0xE5:
@@ -219,22 +245,27 @@ internal static class XlsReader
 
     private static string ErrorText(byte code) => code switch { 0x00 => "#NULL!", 0x07 => "#DIV/0!", 0x0F => "#VALUE!", 0x17 => "#REF!", 0x1D => "#NAME?", 0x24 => "#NUM!", 0x2A => "#N/A", _ => "#ERR" };
 
-    /// <summary>String with a 1-byte length (font and sheet names).</summary>
-    private static string ShortString(byte[] b, int at)
+    /// <summary>String with a 1-byte length (font and sheet names), clamped to its containing record.</summary>
+    private static string ShortString(byte[] b, int at, int recordEnd)
     {
-        if (at + 2 > b.Length) return "";
+        var limit = Math.Min(recordEnd, b.Length);
+        if (at + 2 > limit) return "";
         int count = b[at], wide = b[at + 1] & 1;
-        return wide != 0 ? Encoding.Unicode.GetString(b, at + 2, Math.Min(count * 2, b.Length - at - 2)) : Encoding.Latin1.GetString(b, at + 2, Math.Min(count, b.Length - at - 2));
+        var avail = Math.Max(0, limit - at - 2);
+        return wide != 0 ? Encoding.Unicode.GetString(b, at + 2, Math.Min(count * 2, avail) & ~1) : Encoding.Latin1.GetString(b, at + 2, Math.Min(count, avail));
     }
 
-    /// <summary>String with a 2-byte length (labels, formats, formula results).</summary>
-    private static string LongString(byte[] b, int at)
+    /// <summary>String with a 2-byte length (labels, formats, formula results), clamped to its containing record.</summary>
+    private static string LongString(byte[] b, int at, int recordEnd)
     {
-        if (at + 3 > b.Length) return "";
+        var limit = Math.Min(recordEnd, b.Length);
+        if (at + 3 > limit) return "";
         int count = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(at)), flags = b[at + 2], start = at + 3;
         if ((flags & 8) != 0) start += 2;
         if ((flags & 4) != 0) start += 4;
-        return (flags & 1) != 0 ? Encoding.Unicode.GetString(b, start, Math.Min(count * 2, Math.Max(0, b.Length - start))) : Encoding.Latin1.GetString(b, start, Math.Min(count, Math.Max(0, b.Length - start)));
+        if (start >= limit) return "";
+        var avail = limit - start;
+        return (flags & 1) != 0 ? Encoding.Unicode.GetString(b, start, Math.Min(count * 2, avail) & ~1) : Encoding.Latin1.GetString(b, start, Math.Min(count, avail));
     }
 
     /// <summary>
@@ -261,6 +292,7 @@ internal static class XlsReader
 
         for (var i = 0; i < total; i++)
         {
+            if ((i & 1023) == 0) Guard.Check();
             if (p >= end && !NextRecord()) break;
             if (p + 3 > b.Length) break;
             int count = U16(p), flags = b[p + 2];

@@ -124,11 +124,14 @@ internal static class SheetRenderer
 
                 var any = false;
                 var lines = new List<(float, float, float, float)>();
+                var renderedCells = 0;
                 for (var r = row1; r <= row2; r++)
                 {
+                    if ((r & 31) == 0) Guard.Check();
                     if (!sheet.Rows.TryGetValue(r, out var cells) || ys[r - row1 + 1] - ys[r - row1] <= 0) continue;
                     foreach (var (c, cell) in cells)
                     {
+                        if ((++renderedCells & 255) == 0) Guard.Check();
                         if (c < column1 || c > column2 || covered.Contains((r, c)) || xs[c - column1 + 1] - xs[c - column1] <= 0) continue;
                         int endRow = r, endColumn = c;
                         if (merges.TryGetValue((r, c), out var merge)) { endRow = Math.Min(merge.Row2, row2); endColumn = Math.Min(merge.Column2, column2); }
@@ -152,15 +155,17 @@ internal static class SheetRenderer
                             textBox.Right = xs[next - column1];
                         }
                         var font = Font(style.Font);
+                        var safeSize = Math.Max(1f, font.Size);
                         var paragraph = new Paragraph
                         {
                             Props = new ParaProps { Align = align switch { HAlign.Center => Align.Center, HAlign.Right => Align.Right, _ => Align.Left } },
                             MarkProps = font,
                         };
-                        paragraph.Inlines.Add(new TextInline { Props = font, Text = cell.Text });
-                        textBox.Left += Padding * scale; textBox.Right -= Padding * scale;
+                        var displayText = cell.Text.Length > SheetSnapshot.MaxCellTextLength ? cell.Text[..SheetSnapshot.MaxCellTextLength] : cell.Text;
+                        paragraph.Inlines.Add(new TextInline { Props = font, Text = displayText });
+                        textBox.Left += Padding * scale; textBox.Right = Math.Min(textBox.Right - Padding * scale, pageWidth);
                         // content never leaves its cell vertically: wrapped text keeps only the lines that fit the row
-                        var fitting = Math.Max(1, (int)((box.Height + 1) / (font.Size * 1.15f)));
+                        var fitting = Math.Clamp((int)((box.Height + 1) / (safeSize * 1.15f)), 1, 200);
                         if (textBox.Width > 1) text.LayoutBox(scene, [paragraph], textBox, style.VAlign, maxLines: style.Wrap ? fitting : 1);
                     }
                 }

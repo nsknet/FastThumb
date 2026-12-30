@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using FastThumb;
 using FastThumb.Layout;
@@ -33,7 +35,7 @@ try
 }
 catch (UsageException e)
 {
-    Console.Error.WriteLine($"fastthumb: {e.Message}");
+    Console.Error.WriteLine($"fastthumb: {Cli.SanitizeTerminal(e.Message)}");
     Console.Error.WriteLine("Try 'fastthumb --help'.");
     return 2;
 }
@@ -155,21 +157,43 @@ sealed record RunSettings(
         try { options.Validate(); }
         catch (ArgumentException e) { throw new UsageException(e.Message.Split(" (Parameter")[0]); }
 
-        var files = new List<(string, string)>();
+        var enumOptions = new EnumerationOptions
+        {
+            RecurseSubdirectories = true,
+            AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.System,
+            IgnoreInaccessible = true,
+        };
+        var files = new List<(string Path, string Name)>();
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddInput(string fullPath, string relativeKey, string flattened)
+        {
+            if (Cli.IsUnsafeInputFile(fullPath)) return;
+            var safe = Cli.SafeOutputBaseName(flattened);
+            if (!usedNames.Add(safe))
+            {
+                var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(relativeKey)))[..8].ToLowerInvariant();
+                safe = $"{safe}_{hash}";
+                var suffix = 2;
+                while (!usedNames.Add(safe)) safe = $"{safe}_{suffix++}";
+            }
+            files.Add((fullPath, safe));
+        }
+
         foreach (var input in inputs)
         {
             if (Directory.Exists(input))
-                files.AddRange(Directory.EnumerateFiles(input, "*", SearchOption.AllDirectories)
+            {
+                foreach (var f in Directory.EnumerateFiles(input, "*", enumOptions)
                     .Where(f => include == null || include.Contains(Path.GetExtension(f).ToLowerInvariant()))
-                    .Order(StringComparer.Ordinal)
-                    .Select(f => (f, Path.GetRelativePath(input, f).Replace('\\', '/').Replace("/", "__"))));
-            else if (File.Exists(input)) files.Add((input, Path.GetFileName(input)));
+                    .Order(StringComparer.Ordinal))
+                {
+                    var rel = Path.GetRelativePath(input, f).Replace('\\', '/');
+                    AddInput(f, rel, rel.Replace("/", "__"));
+                }
+            }
+            else if (File.Exists(input)) AddInput(input, Path.GetFullPath(input), Path.GetFileName(input));
             else throw new UsageException($"not found: {input}");
         }
-        // "a/b.docx" and "a__b.docx" (or one name under two inputs) would write the same outputs: one would silently replace the other
-        var clash = files.GroupBy(f => f.Item2, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
-        if (clash != null)
-            throw new UsageException($"two inputs would write the same output name '{clash.Key}': {string.Join(", ", clash.Select(f => f.Item1))}");
         return new RunSettings(files, outDir, options, parallel, json, quiet, verbose, color && !json, skipExisting);
     }
 
@@ -430,7 +454,13 @@ static class Cli
         {
             var names = (o.IncludeFullSize ? new[] { "full" } : []).Concat(o.Sizes.Select(s => s.ToString(CultureInfo.InvariantCulture)));
             var imagesThere = !wantImages || names.All(n => File.Exists(ImagePath(n)));
-            var pdfThere = !wantPdf || File.Exists(pdfPath) || !HasPreviewPdf(path);
+            bool pdfThere;
+            if (!wantPdf || File.Exists(pdfPath)) pdfThere = true;
+            else
+            {
+                try { pdfThere = !HasPreviewPdf(path); }
+                catch (Exception e) { return new FileResult(name, "error", null, 0, 0, 0, 0, 0, null, $"{e.GetType().Name}: {e.Message}"); }
+            }
             var textThere = !wantText || File.Exists(textPath);
             if (imagesThere && pdfThere && textThere) return new FileResult(name, "skipped", null, 0, 0, 0, 0, 0, null, "outputs already there");
         }
@@ -438,6 +468,8 @@ static class Cli
         var clock = Stopwatch.StartNew();
         try
         {
+            if (IsUnsafeInputFile(path))
+                return new FileResult(name, "skipped", null, 0, 0, 0, 0, clock.Elapsed.TotalMilliseconds, null, "skipped non-regular file or link");
             var set = run.Generator.GenerateFromFile(path);
             long imageBytes = 0;
             foreach (var image in set.Images)
@@ -526,7 +558,8 @@ static class Cli
         if (run.Quiet && r.Status != "error") return;
 
         var (tag, color) = r.Status switch { "ok" => ("ok  ", "32"), "skipped" => ("skip", "33"), _ => ("FAIL", "31") };
-        var name = r.Name.Length > nameWidth ? "…" + r.Name[^(nameWidth - 1)..] : r.Name.PadRight(nameWidth);
+        var safeName = SanitizeTerminal(r.Name);
+        var name = safeName.Length > nameWidth ? "…" + safeName[^(nameWidth - 1)..] : safeName.PadRight(nameWidth);
         var line = $"  {Paint(tag, color, run.Color)}  {name}  ";
         if (r.Status == "ok")
         {
@@ -539,7 +572,7 @@ static class Cli
             if (run.Verbose && r.Timings is { } t)
                 line += Paint($"   [render {Ms(t.Render.TotalMilliseconds)} · pdf {Ms(t.PreviewPdf.TotalMilliseconds)} · images {Ms(t.Encode.TotalMilliseconds)}]", "90", run.Color);
         }
-        else line += Paint(r.Message ?? "", r.Status == "error" ? "31" : "33", run.Color);
+        else line += Paint(SanitizeTerminal(r.Message ?? ""), r.Status == "error" ? "31" : "33", run.Color);
         Console.WriteLine(line);
     }
 
@@ -562,8 +595,87 @@ static class Cli
         if (results.Length > 1)
         {
             var slowest = results.Where(r => r.Status == "ok").MaxBy(r => r.Ms)!;
-            output.WriteLine($"slowest: {slowest.Name} ({Ms(slowest.Ms)})");
+            output.WriteLine($"slowest: {SanitizeTerminal(slowest.Name)} ({Ms(slowest.Ms)})");
         }
+    }
+
+    private static readonly HashSet<string> WindowsDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    /// <summary>True if a path is a symbolic link, Windows reserved device name, or non-seekable Unix FIFO/socket.</summary>
+    public static bool IsUnsafeInputFile(string path)
+    {
+        try
+        {
+            var fileName = Path.GetFileName(path);
+            if (IsWindowsReservedName(fileName)) return true;
+            var attrs = File.GetAttributes(path);
+            if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Device | FileAttributes.Directory)) != 0) return true;
+            if (new FileInfo(path).LinkTarget != null) return true;
+            if (!OperatingSystem.IsWindows() && IsNonSeekableUnixFile(path)) return true;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        return false;
+    }
+
+    private static bool IsWindowsReservedName(string name)
+    {
+        var dot = name.IndexOf('.');
+        var stem = (dot >= 0 ? name[..dot] : name).TrimEnd(' ');
+        return WindowsDeviceNames.Contains(stem);
+    }
+
+    /// <summary>Neutralises control characters and Windows reserved device names in flattened output names.</summary>
+    public static string SafeOutputBaseName(string name)
+    {
+        var sb = new StringBuilder(name.Length);
+        foreach (var ch in name)
+            sb.Append(ch is < ' ' or '\x7f' or '/' or '\\' ? '_' : ch);
+        var clean = sb.ToString();
+        if (clean.Length == 0 || clean is "." or "..") clean = "_file";
+        if (IsWindowsReservedName(clean)) clean = "_" + clean;
+        return clean;
+    }
+
+    /// <summary>Replaces ANSI escape, control, and bidirectional override characters before printing to a terminal.</summary>
+    public static string SanitizeTerminal(string text)
+    {
+        if (string.IsNullOrEmpty(text)) return text;
+        StringBuilder? sb = null;
+        for (var i = 0; i < text.Length; i++)
+        {
+            var ch = text[i];
+            var bad = ch < 0x20 || ch == 0x7F || ch is >= '\u0080' and <= '\u009F'
+                || ch is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069';
+            if (!bad) { sb?.Append(ch); continue; }
+            sb ??= new StringBuilder(text, 0, i, text.Length);
+            sb.Append(ch is '\r' or '\n' or '\t' ? ' ' : '?');
+        }
+        return sb?.ToString() ?? text;
+    }
+
+    [DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    private static extern int UnixOpen([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
+
+    [DllImport("libc", EntryPoint = "lseek", SetLastError = true)]
+    private static extern long UnixLseek(int fd, long offset, int whence);
+
+    [DllImport("libc", EntryPoint = "close")]
+    private static extern int UnixClose(int fd);
+
+    private static bool IsNonSeekableUnixFile(string path)
+    {
+        // O_RDONLY | O_NONBLOCK never blocks on a named pipe (FIFO); lseek(SEEK_CUR) fails with ESPIPE on pipes/sockets
+        var nonBlock = OperatingSystem.IsMacOS() ? 0x0004 : 0x0800;
+        var fd = UnixOpen(path, nonBlock);
+        if (fd < 0) return false;
+        try { return UnixLseek(fd, 0, 1) < 0; }
+        finally { UnixClose(fd); }
     }
 
     private static double Median(IEnumerable<double> values)

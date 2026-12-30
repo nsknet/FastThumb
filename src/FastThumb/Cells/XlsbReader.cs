@@ -20,7 +20,7 @@ internal static class XlsbReader
 
     public static List<SheetSnapshot> Read(byte[] data)
     {
-        using var zip = new ZipArchive(new MemoryStream(data, false), ZipArchiveMode.Read);
+        using var zip = Guard.OpenZip(data);
         byte[]? Part(string path)
         {
             var entry = zip.GetEntry(path);
@@ -43,15 +43,17 @@ internal static class XlsbReader
 
         var date1904 = false;
         var sheets = new List<SheetSnapshot>();
+        var seenParts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (type, body) in Records(workbook))
         {
             if (type == 153 && body.Length >= 4) date1904 = (body[0] & 1) != 0;          // BrtWbProp
             if (type != 156 || body.Length < 12) continue;                                // BrtBundleSh
+            if (sheets.Count >= SheetSnapshot.MaxSheets) break;
             var sheet = new SheetSnapshot { Visible = BinaryPrimitives.ReadUInt32LittleEndian(body) == 0 };
             var id = WideString(body, 8, out var next);
             sheet.Name = WideString(body, next, out _);
             sheets.Add(sheet);
-            if (!sheet.Visible || !targets.TryGetValue(id, out var path) || Part(path) is not { } part) continue;
+            if (!sheet.Visible || !targets.TryGetValue(id, out var path) || !seenParts.Add(path) || Part(path) is not { } part) continue;
             var defaultFont = styles.Count > 0 ? styles[0].Font : SheetSnapshot.DefaultStyle.Font;
             sheet.DefaultColumnWidth = SheetSnapshot.WidthToPoints(8.43 + 5.0 / 7, defaultFont);
             ReadSheet(part, sheet, strings, styles, date1904, defaultFont);
@@ -63,8 +65,10 @@ internal static class XlsbReader
     private static IEnumerable<(int Type, byte[] Body)> Records(byte[] data)
     {
         var position = 0;
+        var count = 0;
         while (position < data.Length)
         {
+            if ((++count & 1023) == 0) Guard.Check();
             int type = data[position++];
             if ((type & 0x80) != 0 && position < data.Length) type = (type & 0x7F) | (data[position++] << 7);
             int length = 0, shift = 0;
@@ -122,7 +126,7 @@ internal static class XlsbReader
             switch (type)
             {
                 case 44 when b.Length >= 6: formats[BinaryPrimitives.ReadUInt16LittleEndian(b)] = WideString(b, 2, out _); break;   // BrtFmt
-                case 43 when b.Length >= 25:                                                                                          // BrtFont
+                case 43 when b.Length >= 25 && fonts.Count < 65_536:                                                              // BrtFont
                     fonts.Add(new RunProps
                     {
                         Size = BinaryPrimitives.ReadUInt16LittleEndian(b) / 20f,
@@ -130,20 +134,20 @@ internal static class XlsbReader
                         Bold = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(4)) >= 600,
                         Underline = b[8] != 0,
                         Color = Color(b, 12) ?? SKColors.Black,
-                        Font = WideString(b, 21, out _) is { Length: > 0 } name ? name : "Calibri",
+                        Font = Guard.ClampFontName(WideString(b, 21, out _) is { Length: > 0 } name ? name : "Calibri"),
                     });
                     break;
-                case 45 when b.Length >= 20:                                                                                          // BrtFill
+                case 45 when b.Length >= 20 && fills.Count < 65_536:                                                              // BrtFill
                     var pattern = BinaryPrimitives.ReadUInt32LittleEndian(b);
                     fills.Add(pattern == 0 ? null : pattern == 1 ? Color(b, 4) : Color(b, 12) ?? Color(b, 4));
                     break;
-                case 46 when b.Length >= 41:                                                                                          // BrtBorder: top, bottom, left, right (style + colour each)
+                case 46 when b.Length >= 41 && borders.Count < 65_536:                                                            // BrtBorder: top, bottom, left, right (style + colour each)
                     bool Side(int index) => BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(1 + index * 10)) != 0;
                     borders.Add((Side(2), Side(0), Side(3), Side(1)));
                     break;
                 case 617: inCellFormats = true; break;                                                                                // BrtBeginCellXFs
                 case 618: inCellFormats = false; break;
-                case 47 when inCellFormats && b.Length >= 14:                                                                         // BrtXF
+                case 47 when inCellFormats && b.Length >= 14 && result.Count < 65_536:                                             // BrtXF
                     var style = new CellStyle();
                     int fontId = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(4)), fillId = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(6)), borderId = BinaryPrimitives.ReadUInt16LittleEndian(b.AsSpan(8));
                     if (fontId < fonts.Count) style.Font = fonts[fontId];
@@ -203,7 +207,7 @@ internal static class XlsbReader
                     var cell = sheet.Cell(row, BinaryPrimitives.ReadInt32LittleEndian(b));
                     var styleIndex = (int)(BinaryPrimitives.ReadUInt32LittleEndian(b.AsSpan(4)) & 0xFFFFFF);
                     var style = cell.Style = styleIndex < styles.Count ? styles[styleIndex] : SheetSnapshot.DefaultStyle;
-                    void Number(double value) { cell.Text = NumberFormat.Format(value, style.Format, date1904); cell.Numeric = true; }
+                    void Number(double value) { cell.Text = SheetSnapshot.ClipText(NumberFormat.Format(value, style.Format, date1904)); cell.Numeric = true; }
                     switch (type)
                     {
                         case 2 when b.Length >= 12:                                                           // RK: packed integer or double, optionally / 100
@@ -217,7 +221,7 @@ internal static class XlsbReader
                             cell.Text = b[8] switch { 0x00 => "#NULL!", 0x07 => "#DIV/0!", 0x0F => "#VALUE!", 0x17 => "#REF!", 0x1D => "#NAME?", 0x24 => "#NUM!", 0x2A => "#N/A", _ => "#ERR" };
                             cell.Centered = true;
                             break;
-                        case 6 or 8: cell.Text = WideString(b, 8, out _); break;
+                        case 6 or 8: cell.Text = SheetSnapshot.ClipText(WideString(b, 8, out _)); break;
                         case 7 when b.Length >= 12:
                             var index = BinaryPrimitives.ReadInt32LittleEndian(b.AsSpan(8));
                             cell.Text = index >= 0 && index < strings.Count ? strings[index] : "";
