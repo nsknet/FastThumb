@@ -32,7 +32,7 @@ public class SecurityTests
         const int megabytes = 300;
         var bomb = HostileFiles.ZipBombDocx(megabytes);
         // the uncompressed size in the local and central headers: 300 MB + the XML around it, rewritten to 1 KB
-        var realSize = Zip.Read(bomb).Single(p => p.Name == "word/document.xml").Content.Length;
+        var realSize = Zip.SizeOf(bomb, "word/document.xml");
         Assert.True(realSize > megabytes << 20);
         Assert.InRange(Zip.Patch(bomb, (uint)realSize, 1024), 1, 2);
         // refused by the limit, or by the ZIP reader noticing the mismatch: in both cases as a damaged document

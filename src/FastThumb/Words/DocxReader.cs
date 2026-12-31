@@ -538,7 +538,7 @@ internal sealed class DocxReader : IPageSource, IPageDecorations, IDisposable
             }
             yield break;
         }
-        using var reader = Guard.Depth(XmlReader.Create(new StringReader(_documentXml!), new XmlReaderSettings { IgnoreWhitespace = false, DtdProcessing = DtdProcessing.Prohibit }));
+        using var reader = Guard.Depth(new StringReader(_documentXml!), new XmlReaderSettings { IgnoreWhitespace = false, DtdProcessing = DtdProcessing.Prohibit });
         if (!reader.ReadToFollowing("body", W.NamespaceName)) yield break;
         var depth = reader.Depth + 1;
         reader.Read();

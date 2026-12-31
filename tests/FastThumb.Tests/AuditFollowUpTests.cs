@@ -24,7 +24,8 @@ public partial class AuditSecurityRegressionTests
         return result!;
     }
 
-    private static string Many(string text, int count) => string.Concat(Enumerable.Repeat(text, count));
+    /// <summary>Not string.Concat: that builds the text in arrays of a pool, which holds on to hundreds of megabytes.</summary>
+    private static string Many(string text, int count) => new StringBuilder(text.Length * count).Insert(0, text, count).ToString();
 
     // ---- ordinary files --------------------------------------------------------------------------
 
@@ -290,6 +291,54 @@ public partial class AuditSecurityRegressionTests
         var docx = OfficeFiles.DocxFromDocumentXml(OfficeFiles.DocumentXml(Many(element, 9_000)));
         TestUtil.Throws<ResourceLimitExceededException>(LongLimit, () => Whole.Generate(docx, "attributes.docx"));
     }
+
+    private static string Names(int count, string format) => string.Concat(Enumerable.Range(0, count).Select(i => string.Format(format, i)));
+
+    /// <summary>The sample workbook with another worksheet.</summary>
+    private static byte[] WorkbookOf(string sheet)
+    {
+        using var file = new MemoryStream();
+        file.Write(OfficeFiles.Xlsx(), 0, OfficeFiles.Xlsx().Length);
+        using (var zip = new ZipArchive(file, ZipArchiveMode.Update, leaveOpen: true))
+        {
+            zip.GetEntry("xl/worksheets/sheet1.xml")!.Delete();
+            using var part = zip.CreateEntry("xl/worksheets/sheet1.xml").Open();
+            var data = Encoding.UTF8.GetBytes($"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">{sheet}<sheetData><row r=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>");
+            part.Write(data, 0, data.Length);
+        }
+        return file.ToArray();
+    }
+
+    [Theory]
+    [InlineData("xlsx")]
+    [InlineData("docx")]
+    [InlineData("svg")]
+    public void A_tag_of_very_many_attributes_is_refused_before_it_is_read_whole(string format)
+    {
+        byte[] File(int count)
+        {
+            var tag = "<x " + Names(count, "a{0}='' ") + "/>";
+            return format switch
+            {
+                "xlsx" => WorkbookOf(tag),
+                "docx" => OfficeFiles.DocxFromDocumentXml(OfficeFiles.DocumentXml(tag)),
+                _ => Encoding.UTF8.GetBytes($"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\">{tag}</svg>"),
+            };
+        }
+        Whole.Generate(File(5_000), "tag." + format);
+        TestUtil.Throws<ResourceLimitExceededException>(Limit, () => Whole.Generate(File(210_000), "tag." + format));
+    }
+
+    [Fact]
+    public void Different_names_of_a_worksheet_are_bounded()
+    {
+        Whole.Generate(WorkbookOf(Names(5_000, "<a{0}/>")), "names.xlsx");
+        TestUtil.Throws<ResourceLimitExceededException>(Limit, () => Whole.Generate(WorkbookOf(Names(510_000, "<a{0}/>")), "names.xlsx"));
+    }
+
+    [Fact]
+    public void Tags_of_a_worksheet_that_nest_are_refused() =>
+        TestUtil.Throws<ResourceLimitExceededException>(Limit, () => Whole.Generate(WorkbookOf(Many("<a>", 300) + Many("</a>", 300)), "nested.xlsx"));
 
     // ---- PDF: ways around the pre-flight ---------------------------------------------------------
 

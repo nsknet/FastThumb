@@ -87,7 +87,7 @@ internal static class Jpeg2000Decoder
         // each component of the picture at the reduced resolution, as the 8-bit values it ends up as; components past the
         // fourth are not shown, so they are not decoded either
         var count = Math.Min(stream.Components.Length, 4);
-        var planes = new byte[count][];
+        byte[][]? planes = null;                                 // made once the first tile is known to fit in memory
         var bounds = new (int X0, int Y0, int Width, int Height)[count];
         for (var c = 0; c < count; c++)
         {
@@ -99,10 +99,14 @@ internal static class Jpeg2000Decoder
             var ch = Math.Max(0, cy1 - cy0);
             bounds[c] = (cx0, cy0, cw, ch);
             request.Check(Math.Max(1, cw), Math.Max(1, ch));
-            planes[c] = new byte[(long)cw * ch];
-            var empty = Level(0, component.Precision);           // where no tile puts a sample
-            if (empty != 0) planes[c].AsSpan().Fill(empty);
         }
+        byte[][] Planes() => bounds.Select((b, c) =>
+        {
+            var plane = new byte[(long)b.Width * b.Height];
+            var empty = Level(0, stream.Components[c].Precision);    // where no tile puts a sample
+            if (empty != 0) plane.AsSpan().Fill(empty);
+            return plane;
+        }).ToArray();
 
         var budget = new TileDecoder.Budget();
         foreach (var (tile, entry) in stream.Tiles.OrderBy(t => t.Key))
@@ -121,6 +125,7 @@ internal static class Jpeg2000Decoder
                 (tileStart, tileEnd) = (0, tileData.Length);
             }
             var samples = new TileDecoder(stream, tile, parameters, tileData, tileStart, tileEnd, entry.Headers?.ToArray(), reduce, budget).Decode(count);
+            planes ??= Planes();
             if (parameters.Transform) InverseTransform(samples, parameters.Styles[0].Reversible);
             for (var c = 0; c < count; c++)
             {
@@ -140,7 +145,7 @@ internal static class Jpeg2000Decoder
                 }
             }
         }
-        return Compose(stream, planes, bounds, width, height, reduce, colourSpace);
+        return Compose(stream, planes ?? Planes(), bounds, width, height, reduce, colourSpace);
     }
 
     /// <summary>A sample as an 8-bit value: level shift, rounding and scaling (G.1).</summary>

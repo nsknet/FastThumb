@@ -41,6 +41,13 @@ internal static class Zip
         return buffer.ToArray();
     }
 
+    /// <summary>The uncompressed size of an entry, as the package declares it.</summary>
+    public static long SizeOf(byte[] package, string name)
+    {
+        using var zip = new ZipArchive(new MemoryStream(package, false), ZipArchiveMode.Read);
+        return zip.GetEntry(name)!.Length;
+    }
+
     /// <summary>Every entry of a package, in order.</summary>
     public static List<(string Name, byte[] Content)> Read(byte[] package)
     {

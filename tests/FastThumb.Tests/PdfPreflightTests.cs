@@ -596,7 +596,9 @@ public class PdfPreflightTests
     public void A_stream_that_inflates_to_more_than_the_limit_is_refused()
     {
         // 100 MB of spaces in 100 KB: as page content, as a form, behind a second filter, and as an object stream
-        var bomb = Zlib(Enumerable.Repeat((byte)' ', 100 << 20).ToArray());
+        var spaces = new byte[100 << 20];
+        spaces.AsSpan().Fill((byte)' ');
+        var bomb = Zlib(spaces);
         Assert.True(bomb.Length < 1 << 20);
         Refused(Pdf([Bytes(Catalog), Bytes(OnePage), Page("/Contents 4 0 R"), Stream("/Filter /FlateDecode", bomb)]));
         Refused(Pdf([Bytes(Catalog), Bytes(OnePage), Page("/Contents 4 0 R /Resources << /XObject << /Y 5 0 R >> >>"), Stream("", "/Y Do"), Stream($"{FormDictionary} /Filter /FlateDecode", bomb)]));

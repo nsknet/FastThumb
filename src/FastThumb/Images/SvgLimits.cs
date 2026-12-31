@@ -117,7 +117,7 @@ internal static class SvgLimits
         try
         {
             using var stream = new MemoryStream(data, writable: false);
-            using var reader = XmlReader.Create(stream, ReaderSettings);
+            using var reader = Guard.Streamed(stream, ReaderSettings);
             var positioned = false;                                  // already on the next node
             while (positioned || reader.Read())
             {

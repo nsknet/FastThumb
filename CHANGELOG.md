@@ -45,6 +45,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The time a path takes to draw is estimated before it is drawn, for XPS pages and Illustrator artwork: a small file could
   describe one that takes minutes and cannot be interrupted. Overlapping slide records of a PPT file, geometry that XPS
   pages share, and JPEG 2000 components that are never shown no longer multiply the work.
+- One XML tag of millions of attributes, or a worksheet of millions of different tag names, took close to a gigabyte from
+  a small file. Both are limited, in SVG files too.
 
 ## [1.8.0] - 2026-12-22
 

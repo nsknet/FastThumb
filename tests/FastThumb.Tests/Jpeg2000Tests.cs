@@ -79,7 +79,7 @@ public class Jpeg2000Tests(ITestOutputHelper output)
     }
 
     /// <summary>A codestream with one tile and one component, its header declaring the size and levels, and almost no data.</summary>
-    private static byte[] HeaderOnly(int width, int height, int levels)
+    internal static byte[] HeaderOnly(int width, int height, int levels)
     {
         using var output = new MemoryStream();
         void U16(int v) { output.WriteByte((byte)(v >> 8)); output.WriteByte((byte)v); }
@@ -94,20 +94,6 @@ public class Jpeg2000Tests(ITestOutputHelper output)
         output.Write(new byte[16]);
         U16(0xFFD9);
         return output.ToArray();
-    }
-
-    [Fact]
-    public void A_header_declaring_a_huge_size_is_refused_when_it_cannot_be_reduced()
-    {
-        var huge = HeaderOnly(60000, 60000, 0);
-        Assert.Equal(DocumentFormat.Image, ThumbnailGenerator.DetectFormat(huge));
-        Assert.Throws<ResourceLimitExceededException>(() => Generator.Generate(huge, "huge.j2k"));
-        // with levels to drop, it is decoded small: there is no data, so the picture is flat grey
-        var reducible = HeaderOnly(60000, 60000, 8);
-        // a picture of hundreds of megapixels is still drawn: a slow CI runner needs more than the default time limit
-        var patient = new ThumbnailGenerator(new ThumbnailOptions { Limits = new ResourceLimits { Timeout = TimeSpan.FromMinutes(5) } });
-        var full = patient.Generate(reducible, "huge.j2k").FullSize!;
-        Assert.InRange(full.Width, 1, 16384);
     }
 
     [Fact]
@@ -142,4 +128,25 @@ public class Jpeg2000Tests(ITestOutputHelper output)
         Assert.Equal((320, 200), (result.FullSize!.Width, result.FullSize.Height));
     }
 
+}
+
+/// <summary>A picture of hundreds of megapixels, which takes gigabytes to decode.</summary>
+[Collection(Timed.Name)]   // runs alone: next to the other tests it slows them all down
+public class Jpeg2000LargeTests
+{
+    private static readonly ThumbnailGenerator Generator = new(ThumbnailOptions.Default with { Sizes = [200] });
+
+    [Fact]
+    public void A_header_declaring_a_huge_size_is_refused_when_it_cannot_be_reduced()
+    {
+        var huge = Jpeg2000Tests.HeaderOnly(60000, 60000, 0);
+        Assert.Equal(DocumentFormat.Image, ThumbnailGenerator.DetectFormat(huge));
+        Assert.Throws<ResourceLimitExceededException>(() => Generator.Generate(huge, "huge.j2k"));
+        // with levels to drop, it is decoded small: there is no data, so the picture is flat grey
+        var reducible = Jpeg2000Tests.HeaderOnly(60000, 60000, 8);
+        // a picture of hundreds of megapixels is still drawn: a slow CI runner needs more than the default time limit
+        var patient = new ThumbnailGenerator(new ThumbnailOptions { Limits = new ResourceLimits { Timeout = TimeSpan.FromMinutes(5) } });
+        var full = patient.Generate(reducible, "huge.j2k").FullSize!;
+        Assert.InRange(full.Width, 1, 16384);
+    }
 }

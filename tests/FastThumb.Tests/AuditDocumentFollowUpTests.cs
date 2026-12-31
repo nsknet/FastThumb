@@ -141,7 +141,7 @@ public partial class AuditSecurityRegressionTests
         var before = GC.GetTotalMemory(false);
         // 268 megapixels, within MaxPixels: five gigabytes of samples and wavelet bands
         TestUtil.Throws<ResourceLimitExceededException>(Limit, () => Generator.Generate(Jpeg2000Header(16384, 16384, 4), "large.j2k"));
-        Assert.True(GC.GetTotalMemory(false) - before < 2L << 30);
+        Assert.True(GC.GetTotalMemory(false) - before < 1L << 30);
     }
 
     // ---- XPS -------------------------------------------------------------------------------------

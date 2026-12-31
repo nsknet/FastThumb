@@ -61,6 +61,12 @@ internal static class Guard
     /// <summary>Deepest element nesting accepted in an XML part; real documents stay far below it.</summary>
     public const int MaxXmlDepth = 256;
 
+    /// <summary>Most names one tag may hold: an attribute has one, or two with a prefix.</summary>
+    public const int MaxTagNames = 200_000;
+
+    /// <summary>Most different names of elements and attributes in one XML part, and their characters in all; the reader keeps them.</summary>
+    public const int MaxXmlNames = 500_000, MaxXmlNameChars = 16_000_000;
+
     /// <summary>Per-call resource counters held on the active thread; zero allocation on hot paths.</summary>
     internal sealed class CallBudget
     {
@@ -441,34 +447,84 @@ internal static class Guard
 
     public static XDocument LoadXml(Stream stream)
     {
-        using var reader = Depth(XmlReader.Create(stream, Tree));
+        using var reader = Depth(stream, Tree);
         return XDocument.Load(reader);
     }
 
     public static XDocument ParseXml(string text)
     {
-        using var reader = Depth(XmlReader.Create(new StringReader(text), Tree));
+        using var reader = Depth(new StringReader(text), Tree);
         return XDocument.Load(reader);
     }
 
     /// <summary>
-    /// The reader, failing once elements nest deeper than <see cref="MaxXmlDepth"/> or total nodes exceed <see cref="MaxXmlNodes"/>.
+    /// A reader that fails once elements nest deeper than <see cref="MaxXmlDepth"/> or total nodes exceed <see cref="MaxXmlNodes"/>.
     /// Needed before building a tree (XDocument.Load, XNode.ReadFrom): each node added walks up to the root, so a deep part costs depth squared.
     /// </summary>
-    public static XmlReader Depth(XmlReader reader) => new DepthLimitedReader(reader, tree: true);
+    public static XmlReader Depth(Stream stream, XmlReaderSettings settings)
+    {
+        var names = new LimitedNames();
+        return new DepthLimitedReader(XmlReader.Create(stream, names.In(settings)), names, tree: true);
+    }
+
+    public static XmlReader Depth(TextReader text, XmlReaderSettings settings)
+    {
+        var names = new LimitedNames();
+        return new DepthLimitedReader(XmlReader.Create(text, names.In(settings)), names, tree: true);
+    }
 
     /// <summary>
-    /// Like <see cref="Depth"/>, for a part that is read node by node and not kept: its nodes and attributes are not counted, only
+    /// Like <see cref="Depth(Stream, XmlReaderSettings)"/>, for a part that is read node by node and not kept: its nodes and attributes are not counted, only
     /// the size of the part bounds them. A worksheet has five nodes a cell, and most of its rows may lie past the last one printed.
     /// </summary>
-    public static XmlReader Streamed(XmlReader reader) => new DepthLimitedReader(reader, tree: false);
+    public static XmlReader Streamed(Stream stream, XmlReaderSettings settings)
+    {
+        var names = new LimitedNames();
+        return new DepthLimitedReader(XmlReader.Create(stream, names.In(settings)), names, tree: false);
+    }
 
-    private sealed class DepthLimitedReader(XmlReader inner, bool tree) : XmlReader
+    /// <summary>
+    /// The names a reader meets. It asks for each of them while it parses, so this is where a tag of millions of attributes can
+    /// be stopped: <see cref="XmlReader.Read"/> returns only once it holds them all, some hundred bytes for five in the file.
+    /// </summary>
+    private sealed class LimitedNames : NameTable
+    {
+        private int _count, _chars;
+
+        /// <summary>Names asked for since the last node.</summary>
+        public int InTag;
+
+        public XmlReaderSettings In(XmlReaderSettings settings)
+        {
+            settings = settings.Clone();                             // the settings are shared, the names belong to one reader
+            settings.NameTable = this;
+            return settings;
+        }
+
+        public override string Add(char[] key, int start, int len)
+        {
+            if (++InTag > MaxTagNames) ThrowLimit($"An XML tag holds more than {MaxTagNames:N0} names.");
+            if ((InTag & 4095) == 0) Check();
+            return Get(key, start, len) ?? Kept(base.Add(key, start, len));
+        }
+
+        public override string Add(string key) => Get(key) ?? Kept(base.Add(key));
+
+        private string Kept(string name)
+        {
+            _chars += Math.Min(name.Length, MaxXmlNameChars);
+            if (++_count > MaxXmlNames || _chars > MaxXmlNameChars) ThrowLimit("An XML part has too many different names.");
+            return name;
+        }
+    }
+
+    private sealed class DepthLimitedReader(XmlReader inner, LimitedNames names, bool tree) : XmlReader
     {
         private int _reads;
 
         public override bool Read()
         {
+            names.InTag = 0;
             var more = inner.Read();
             if (more)
             {

@@ -44,17 +44,20 @@ public class ImageCoreContractTests
         // and it refuses from inside a parallel loop when two sizes are made side by side
         var png = CraftedImages.Png((uint)width, (uint)height, 0, ("IDAT", CraftedImages.Zlib(new byte[(width + 1) * height])));
         int[][] sizeSets = [[300], [300, 400], [2500, 1000, 500, 300, 100]];
+        // every pair of fit, parallel and owned, not every combination: each run decodes 23 megapixels
         foreach (var sizes in sizeSets)
             foreach (var fit in new[] { ThumbnailFit.Contain, ThumbnailFit.Cover })
                 foreach (var parallel in new[] { true, false })
                 {
                     var generator = new ThumbnailGenerator(Options with { Sizes = sizes, Fit = fit, EncodeInParallel = parallel });
-                    var error = TestUtil.Within(Limit, () => generator.Generate(png, "line.png"));
+                    var owned = parallel == (fit == ThumbnailFit.Cover);
+                    var error = TestUtil.Within(Limit, () =>
+                    {
+                        if (owned) generator.GenerateOwned(png, "line.png").Dispose();
+                        else generator.Generate(png, "line.png");
+                    });
                     if (error != null && !IsDocumented(error))
-                        Assert.Fail($"{width} x {height}, sizes {string.Join(",", sizes)}, {fit}, parallel {parallel}: {Describe(error)}");
-                    error = TestUtil.Within(Limit, () => generator.GenerateOwned(png, "line.png").Dispose());
-                    if (error != null && !IsDocumented(error))
-                        Assert.Fail($"owned, {width} x {height}, sizes {string.Join(",", sizes)}, {fit}, parallel {parallel}: {Describe(error)}");
+                        Assert.Fail($"{width} x {height}, sizes {string.Join(",", sizes)}, {fit}, parallel {parallel}, owned {owned}: {Describe(error)}");
                 }
     }
 
